@@ -152,12 +152,55 @@ EOF
 echo "[PRE-FLIGHT] Clearing CUDA memory caches..."
 python3 -c "import torch; torch.cuda.empty_cache()" 2>/dev/null || true
 
+# --- vLLM version gate -------------------------------------------------------
+# Inkling 2 Mini is only fully supported in vLLM >= 0.35.0 (nightly).
+# On older builds (0.32.x / 0.34.x) the native vLLM model implementation is
+# missing:
+#   * the model falls back to TransformersMultiModalMoEForCausalLM, and
+#   * Inkling2Processor lacks `_get_num_multimodal_tokens`, breaking the
+#     multimodal encoder budget calculation.
+# To keep the server usable on those builds we disable the image modality
+# so the text-only serving path is used. Upgrade to `nightly` to enable vision.
+VLLM_VERSION="$(python3 -c 'import vllm; print(vllm.__version__)' 2>/dev/null || echo 'unknown')"
+echo "[PRE-FLIGHT] Detected vLLM ${VLLM_VERSION}"
+
+MM_ARGS=()
+if [[ "${VLLM_VERSION}" == "unknown" ]]; then
+  echo "[PRE-FLIGHT][WARN] Unable to query vLLM version." >&2
+  MM_ARGS=(--limit-mm-per-prompt '{"image":0}')
+elif python3 - "${VLLM_VERSION}" <<'PY'
+import sys
+try:
+    from packaging.version import Version
+except Exception:
+    # Fallback: treat anything that is not >=0.35.0 by naive numeric compare.
+    v = sys.argv[1].split("+")[0].split(".")
+    try:
+        major, minor = int(v[0]), int(v[1])
+        raise SystemExit(0 if (major, minor) >= (0, 35) else 1)
+    except Exception:
+        raise SystemExit(1)
+raw = sys.argv[1].split("+")[0]  # drop local / .dev / nightly suffix
+ok = Version(raw) >= Version("0.35.0")
+raise SystemExit(0 if ok else 1)
+PY
+then
+  echo "[PRE-FLIGHT] vLLM >= 0.35.0 — native Inkling 2 Mini implementation + vision enabled."
+else
+  echo "[PRE-FLIGHT][WARN] vLLM ${VLLM_VERSION} < 0.35.0 — Inkling 2 Mini lacks native support." >&2
+  echo "[PRE-FLIGHT][WARN] Disabling image modality to work around missing Inkling2Processor API." >&2
+  echo "[PRE-FLIGHT][WARN] Upgrade to the nightly wheel to enable image input:" >&2
+  echo "                 uv pip install -U vllm --torch-backend=auto --extra-index-url https://wheels.vllm.ai/nightly" >&2
+  MM_ARGS=(--limit-mm-per-prompt '{"image":0}')
+fi
+
 exec vllm serve "${MODEL_PATH}" \
   --host "${SERVE_HOST}" \
   --port "${SERVE_PORT}" \
   --tensor-parallel-size 2 \
   --max-model-len 262144 \
   --gpu-memory-utilization 0.94 \
+  --max-num-batched-tokens 8192 \
   --kv-cache-dtype bfloat16 \
   --dtype bfloat16 \
   --enable-prefix-caching \
@@ -165,4 +208,5 @@ exec vllm serve "${MODEL_PATH}" \
   --reasoning-parser inkling \
   --enable-auto-tool-choice \
   --tool-call-parser inkling \
-  --speculative-config '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}'
+  --speculative-config '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}' \
+  "${MM_ARGS[@]}"
