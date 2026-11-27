@@ -158,7 +158,7 @@ exec vllm serve "${MODEL_PATH}" \
   --tensor-parallel-size 2 \
   --max-model-len 262144 \
   --gpu-memory-utilization 0.94 \
-  --kv-cache-dtype bf16 \
+  --kv-cache-dtype bfloat16 \
   --dtype bfloat16 \
   --enable-prefix-caching \
   --trust-remote-code \
