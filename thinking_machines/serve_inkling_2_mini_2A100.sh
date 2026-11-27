@@ -173,29 +173,31 @@ VLLM_VERSION="$(python3 -c 'import vllm; print(vllm.__version__)' 2>/dev/null ||
 echo "[PRE-FLIGHT] Detected vLLM ${VLLM_VERSION}"
 
 MM_ARGS=()
+VLLM_GE_035=0
+
 if [[ "${VLLM_VERSION}" == "unknown" ]]; then
   echo "[PRE-FLIGHT][WARN] Unable to query vLLM version." >&2
-  MM_ARGS=(--limit-mm-per-prompt '{"image":0}')
 elif python3 - "${VLLM_VERSION}" <<'PY'
 import sys
 try:
     from packaging.version import Version
 except Exception:
-    # Fallback: treat anything that is not >=0.35.0 by naive numeric compare.
     v = sys.argv[1].split("+")[0].split(".")
     try:
         major, minor = int(v[0]), int(v[1])
         raise SystemExit(0 if (major, minor) >= (0, 35) else 1)
     except Exception:
         raise SystemExit(1)
-raw = sys.argv[1].split("+")[0]  # drop local / .dev / nightly suffix
-ok = Version(raw) >= Version("0.35.0")
-raise SystemExit(0 if ok else 1)
+raw = sys.argv[1].split("+")[0]
+raise SystemExit(0 if Version(raw) >= Version("0.35.0") else 1)
 PY
+then
   VLLM_GE_035=1
+fi
+
+if [[ "${VLLM_GE_035}" == "1" ]]; then
   echo "[PRE-FLIGHT] vLLM >= 0.35.0 — native Inkling 2 Mini implementation + vision enabled."
 else
-  VLLM_GE_035=0
   echo "[PRE-FLIGHT][WARN] vLLM ${VLLM_VERSION} < 0.35.0 — Inkling 2 Mini lacks native support." >&2
   echo "[PRE-FLIGHT][WARN] Disabling image modality to work around missing Inkling2Processor API." >&2
   echo "[PRE-FLIGHT][WARN] Upgrade to the nightly wheel to enable image input:" >&2
