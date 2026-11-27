@@ -7,20 +7,24 @@ VENV_DIR="${ROOT_DIR}/../venv"
 SERVE_HOST="${HOST:-127.0.0.1}"
 SERVE_PORT="${PORT:-8000}"
 MODEL_PATH=""
+TENSOR_PARALLEL_SIZE=""
 DEFAULT_MODEL="${ROOT_DIR}/models/thinkingmachines__Inkling-2-Mini"
 
 usage() {
   cat <<EOF
 Usage: $(basename "${BASH_SOURCE[0]}") [MODEL_PATH] [OPTIONS]
-Target Architecture: 2x NVIDIA A100 (80GB) - Tensor Parallelism (TP=2)
+Target Architecture: 2x NVIDIA A100 (80GB)
 
 Notes:
   Ampere SM80 -> BF16 KV cache, BF16 expert activations, capped context.
-  DSpark speculative decoding is enabled via --speculative-config.
+  Tensor parallelism is auto-selected: TP=2 requires vLLM >= 0.35.0 (native
+  Inkling weight loader). On older vLLM builds the fallback loader mis-shards
+  the per-head sink projection and the model fails to load, so TP=1 is used.
 
 Options:
   --host HOST         Host/interface (default: ${SERVE_HOST})
   --port PORT         Port to listen on (default: ${SERVE_PORT})
+  --tp N              Force tensor-parallel size (1 or 2; default: auto)
   -h, --help          Show this help message
 EOF
 }
@@ -31,6 +35,8 @@ while [[ $# -gt 0 ]]; do
     --host=*) SERVE_HOST="${1#*=}"; shift ;;
     --port)   SERVE_PORT="$2"; shift 2 ;;
     --port=*) SERVE_PORT="${1#*=}"; shift ;;
+    --tp)     TENSOR_PARALLEL_SIZE="$2"; shift 2 ;;
+    --tp=*)   TENSOR_PARALLEL_SIZE="${1#*=}"; shift ;;
     -h|--help) usage; exit 0 ;;
     -*)        echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
     *)
@@ -123,7 +129,9 @@ if ! ensure_model_local "${MODEL_PATH}"; then
   exit 1
 fi
 
-export CUDA_VISIBLE_DEVICES="0,1"
+# Expose both A100s. Actual usage depends on the resolved TP size below; TP=1
+# keeps GPU 1 idle but preserves flexibility to force --tp 2 on nightly.
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export FLASHINFER_DISABLE_VERSION_CHECK=1
@@ -131,9 +139,9 @@ export VLLM_ENGINE_READY_TIMEOUT_S=3600
 
 echo "============================================================"
 echo " ▶️ vLLM Cluster Launcher: Inkling 2 Mini (2x A100)"
-echo " Target Arch: 2x A100 80GB (Tensor Parallel size: 2)"
+echo " Target Arch: 2x A100 80GB (TP: auto, see pre-flight output)"
 echo " Precision:   BF16 KV cache / BF16 expert activations (SM80)"
-echo " Speculate:   DSpark (num_speculative_tokens=7)"
+echo " Speculate:   DSpark (enabled if checkpoint declares draft token)"
 echo " Model:       ${MODEL_PATH}"
 echo " Endpoint:    ${SERVE_HOST}:${SERVE_PORT}"
 echo "============================================================"
@@ -184,9 +192,10 @@ raw = sys.argv[1].split("+")[0]  # drop local / .dev / nightly suffix
 ok = Version(raw) >= Version("0.35.0")
 raise SystemExit(0 if ok else 1)
 PY
-then
+  VLLM_GE_035=1
   echo "[PRE-FLIGHT] vLLM >= 0.35.0 — native Inkling 2 Mini implementation + vision enabled."
 else
+  VLLM_GE_035=0
   echo "[PRE-FLIGHT][WARN] vLLM ${VLLM_VERSION} < 0.35.0 — Inkling 2 Mini lacks native support." >&2
   echo "[PRE-FLIGHT][WARN] Disabling image modality to work around missing Inkling2Processor API." >&2
   echo "[PRE-FLIGHT][WARN] Upgrade to the nightly wheel to enable image input:" >&2
@@ -232,10 +241,41 @@ else
   echo "[PRE-FLIGHT][WARN] disabling DSpark speculative decoding for this run." >&2
 fi
 
+# --- Tensor-parallel size selection -----------------------------------------
+# vLLM only has a TP-correct Inkling weight loader in >= 0.35.0. On older builds
+# the TransformersMultiModalMoE fallback column-shards per-head projections
+# (e.g. self_attn.sink_proj -> [24,1152] vs checkpoint [24,2304]) and weight
+# loading fails. TP=1 sidesteps sharding entirely. When TP is not forced with
+# --tp we pick it based on the detected vLLM version and available GPUs.
+GPU_COUNT="$(python3 -c 'import torch; print(torch.cuda.device_count())' 2>/dev/null || echo 0)"
+
+if [[ -n "${TENSOR_PARALLEL_SIZE}" ]]; then
+  echo "[PRE-FLIGHT] Tensor-parallel size forced to ${TENSOR_PARALLEL_SIZE} (--tp)."
+else
+  if [[ ( "${VLLM_VERSION}" == "unknown" ) || "${VLLM_GE_035:-0}" != "1" ]]; then
+    if [[ "${GPU_COUNT}" -ge 2 ]]; then
+      echo "[PRE-FLIGHT] vLLM < 0.35.0 detected: defaulting to TP=1 (avoids Inkling"
+      echo "               per-head sharding bug in the fallback loader)."
+    fi
+    TENSOR_PARALLEL_SIZE=1
+  else
+    TENSOR_PARALLEL_SIZE="${GPU_COUNT}"
+    if [[ "${TENSOR_PARALLEL_SIZE}" -lt 1 ]]; then TENSOR_PARALLEL_SIZE=1; fi
+    if [[ "${TENSOR_PARALLEL_SIZE}" -gt 2 ]]; then TENSOR_PARALLEL_SIZE=2; fi
+    echo "[PRE-FLIGHT] Auto tensor-parallel size: ${TENSOR_PARALLEL_SIZE}"
+  fi
+fi
+
+if [[ "${TENSOR_PARALLEL_SIZE}" == "1" ]] && [[ "${VLLM_VERSION}" != "unknown" ]] && [[ "${VLLM_GE_035:-0}" != "1" ]]; then
+  echo "[PRE-FLIGHT][WARN] Running TP=1 on a single A100 budget; the checkpoint is" >&2
+  echo "                 NVFP4 so weights (~18 GiB) fit comfortably, but throughput" >&2
+  echo "                 and max concurrency are lower than the TP=2 recipe." >&2
+fi
+
 exec vllm serve "${MODEL_PATH}" \
   --host "${SERVE_HOST}" \
   --port "${SERVE_PORT}" \
-  --tensor-parallel-size 2 \
+  --tensor-parallel-size "${TENSOR_PARALLEL_SIZE}" \
   --max-model-len 262144 \
   --gpu-memory-utilization 0.94 \
   --max-num-batched-tokens 8192 \
