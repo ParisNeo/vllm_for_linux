@@ -194,6 +194,44 @@ else
   MM_ARGS=(--limit-mm-per-prompt '{"image":0}')
 fi
 
+# --- DSpark speculative gating ----------------------------------------------
+# vLLM's DSpark speculator requires the model config to expose one of these
+# token-id fields so it can identify the noise / parallel-drafting token:
+#   dflash_config.mask_token_id, mask_token_id, dspark_noise_token_id,
+#   pard_token, ptd_token_id
+# When the checkpoint/config lacks them, vLLM raises:
+#   "Model config must specify ... for parallel drafting."
+# We therefore only enable DSpark when the checkpoint advertises one of these.
+SPEC_ARGS=()
+HAS_DRAFT_TOKEN="$(python3 - "${MODEL_PATH}/config.json" <<'PY'
+import json, sys
+
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+except Exception:
+    print("no")
+    raise SystemExit(0)
+
+candidates = (
+    "mask_token_id",
+    "dspark_noise_token_id",
+    "pard_token",
+    "ptd_token_id",
+)
+dflash = cfg.get("dflash_config") or {}
+has = any(cfg.get(k) is not None for k in candidates) or (dflash.get("mask_token_id") is not None)
+print("yes" if has else "no")
+PY
+)"
+echo "[PRE-FLIGHT] DSpark parallel-drafting token present in config: ${HAS_DRAFT_TOKEN}"
+if [[ "${HAS_DRAFT_TOKEN}" == "yes" ]]; then
+  SPEC_ARGS=(--speculative-config '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}')
+else
+  echo "[PRE-FLIGHT][WARN] Checkpoint does not declare a parallel-drafting token id;" >&2
+  echo "[PRE-FLIGHT][WARN] disabling DSpark speculative decoding for this run." >&2
+fi
+
 exec vllm serve "${MODEL_PATH}" \
   --host "${SERVE_HOST}" \
   --port "${SERVE_PORT}" \
@@ -208,5 +246,5 @@ exec vllm serve "${MODEL_PATH}" \
   --reasoning-parser inkling \
   --enable-auto-tool-choice \
   --tool-call-parser inkling \
-  --speculative-config '{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"}' \
+  "${SPEC_ARGS[@]}" \
   "${MM_ARGS[@]}"
