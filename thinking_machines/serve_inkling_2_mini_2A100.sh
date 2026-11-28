@@ -176,65 +176,102 @@ echo "[PRE-FLIGHT] Clearing CUDA memory caches..."
 python3 -c "import torch; torch.cuda.empty_cache()" 2>/dev/null || true
 
 # --- vLLM version gate -------------------------------------------------------
-# Inkling 2 Mini is only supported in vLLM >= 0.35.0 (nightly). On older
-# builds (0.32.x / 0.34.x) vLLM falls back to the generic
-# TransformersMultiModalMoEForCausalLM path, which cannot load this
-# NVFP4-quantized checkpoint:
-#   * sink_proj is created at half width (packed 4-bit uint8) while the
-#     checkpoint stores the BF16 width -> load-time AssertionError;
+# Inkling 2 Mini requires a vLLM build that ships the native Inkling model
+# implementation (recipe: vLLM >= 0.35.0 / nightly). Confirmed-broken are the
+# *tagged stable* releases (0.32.x, 0.34.x) — they fall back to the generic
+# TransformersMultiModalMoE path, which cannot load this NVFP4 checkpoint:
+#   * sink_proj is created at packed 4-bit width (uint8, 2304/2 = 1152) while
+#     the checkpoint holds the BF16 width -> load-time AssertionError;
 #   * Inkling2Processor lacks `_get_num_multimodal_tokens`, breaking vision.
-# Neither is patchable via CLI flags, so refuse to run unless --force.
+# Nightly/dev builds are versioned under the 0.34.x line but ship features
+# ahead of the published tag, so we cannot reject them on version alone. We
+# classify the running build as one of:
+#   supported  -> nominal tag >= 0.35.0
+#   nightly    -> dev/nightly build (".devNNN" or local "+g<sha>" suffix)
+#   stable_old -> a plain tagged release < 0.35.0 (known broken)
+# `stable_old` hard-aborts; `nightly` warns and proceeds so the user can test
+# whether *this* nightly already carries the Inkling implementation.
 VLLM_VERSION="$(python3 -c 'import vllm; print(vllm.__version__)' 2>/dev/null || echo 'unknown')"
 echo "[PRE-FLIGHT] Detected vLLM ${VLLM_VERSION}"
 
 MM_ARGS=()
-VLLM_GE_035=0
+VLLM_CLASS="unknown"
 
-if [[ "${VLLM_VERSION}" == "unknown" ]]; then
-  echo "[PRE-FLIGHT][WARN] Unable to query vLLM version." >&2
-elif python3 - "${VLLM_VERSION}" <<'PY'
+if [[ "${VLLM_VERSION}" != "unknown" ]]; then
+  VLLM_CLASS="$(python3 - "${VLLM_VERSION}" <<'PY'
 import sys
+raw = sys.argv[1]
+base = raw.split("+")[0]
+
+def ver_tuple(text):
+    parts = text.split(".")
+    nums = []
+    for token in parts[:3]:
+        digits = ""
+        for ch in token:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        nums.append(int(digits) if digits else 0)
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums)
+
 try:
     from packaging.version import Version
+    ge_035 = Version(base) >= Version("0.35.0")
 except Exception:
-    v = sys.argv[1].split("+")[0].split(".")
-    try:
-        major, minor = int(v[0]), int(v[1])
-        raise SystemExit(0 if (major, minor) >= (0, 35) else 1)
-    except Exception:
-        raise SystemExit(1)
-raw = sys.argv[1].split("+")[0]
-raise SystemExit(0 if Version(raw) >= Version("0.35.0") else 1)
+    ge_035 = ver_tuple(base) >= (0, 35, 0)
+
+is_nightly = ("+g" in raw) or (".dev" in base)
+if ge_035:
+    print("supported")
+elif is_nightly:
+    print("nightly")
+else:
+    print("stable_old")
 PY
-then
-  VLLM_GE_035=1
+)"
 fi
 
-if [[ "${VLLM_GE_035}" == "1" ]]; then
-  echo "[PRE-FLIGHT] vLLM >= 0.35.0 — native Inkling 2 Mini implementation + vision enabled."
-else
-  echo "[PRE-FLIGHT][ERROR] vLLM ${VLLM_VERSION} < 0.35.0 — Inkling 2 Mini cannot" >&2
-  echo "                    be served on this vLLM build:" >&2
-  echo "                      * the NVFP4 checkpoint fails with a sink_proj" >&2
-  echo "                        shape assertion ([24,2304] vs [24,1152]);" >&2
-  echo "                      * Inkling2Processor lacks _get_num_multimodal_tokens." >&2
-  echo >&2
-  echo "  Fix (recommended):" >&2
-  echo "    uv pip install -U vllm --torch-backend=auto \\" >&2
-  echo "      --extra-index-url https://wheels.vllm.ai/nightly" >&2
-  echo >&2
-  echo "  Quick helper:  $0 --upgrade" >&2
-  echo "  Bypass gate:   $0 --force   (will fail with the same assertion)" >&2
-  MM_ARGS=(--limit-mm-per-prompt '{"image":0}')
-  if [[ "${FORCE_UNSUPPORTED}" -ne 1 ]]; then
-    exit 1
-  fi
-  echo "[PRE-FLIGHT][WARN] --force set: continuing on unsupported vLLM; expect failure." >&2
-fi
-
-if [[ "${FORCE_UNSUPPORTED}" -eq 1 && "${VLLM_GE_035}" == "1" ]]; then
-  echo "[PRE-FLIGHT][WARN] --force ignored on vLLM >= 0.35.0." >&2
-fi
+case "${VLLM_CLASS}" in
+  supported)
+    echo "[PRE-FLIGHT] vLLM >= 0.35.0 — native Inkling 2 Mini implementation + vision enabled."
+    ;;
+  nightly)
+    echo "[PRE-FLIGHT][INFO] vLLM ${VLLM_VERSION} is a nightly/dev build below the 0.35.0"
+    echo "                   tag. Attempting to serve natively; if model load fails"
+    echo "                   with the sink_proj assertion, this nightly lacks the"
+    echo "                   Inkling implementation yet."
+    echo "[PRE-FLIGHT][INFO] Vision stays disabled on <0.35.0 nightly to avoid the"
+    echo "                   Inkling2Processor._get_num_multimodal_tokens error."
+    MM_ARGS=(--limit-mm-per-prompt '{"image":0}')
+    ;;
+  stable_old)
+    echo "[PRE-FLIGHT][ERROR] vLLM ${VLLM_VERSION} < 0.35.0 — Inkling 2 Mini cannot" >&2
+    echo "                    be served on this tagged release:" >&2
+    echo "                      * the NVFP4 checkpoint fails with a sink_proj" >&2
+    echo "                        shape assertion ([24,2304] vs [24,1152]);" >&2
+    echo "                      * Inkling2Processor lacks _get_num_multimodal_tokens." >&2
+    echo >&2
+    echo "  Fix (recommended):" >&2
+    echo "    uv pip install -U vllm --torch-backend=auto \\" >&2
+    echo "      --extra-index-url https://wheels.vllm.ai/nightly" >&2
+    echo >&2
+    echo "  Quick helper:  $0 --upgrade" >&2
+    echo "  Bypass gate:   $0 --force" >&2
+    MM_ARGS=(--limit-mm-per-prompt '{"image":0}')
+    if [[ "${FORCE_UNSUPPORTED}" -ne 1 ]]; then
+      exit 1
+    fi
+    echo "[PRE-FLIGHT][WARN] --force set: continuing anyway; expect failure." >&2
+    ;;
+  *)
+    echo "[PRE-FLIGHT][WARN] Unable to classify vLLM version; proceeding defensively." >&2
+    MM_ARGS=(--limit-mm-per-prompt '{"image":0}')
+    ;;
+esac
 
 # --- DSpark speculative gating ----------------------------------------------
 # vLLM's DSpark speculator requires the model config to expose one of these
