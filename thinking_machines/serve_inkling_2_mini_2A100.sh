@@ -8,6 +8,8 @@ SERVE_HOST="${HOST:-127.0.0.1}"
 SERVE_PORT="${PORT:-8000}"
 MODEL_PATH=""
 TENSOR_PARALLEL_SIZE=""
+FORCE_UNSUPPORTED=0
+UPGRADE_ONLY=0
 DEFAULT_MODEL="${ROOT_DIR}/models/thinkingmachines__Inkling-2-Mini"
 
 usage() {
@@ -16,15 +18,18 @@ Usage: $(basename "${BASH_SOURCE[0]}") [MODEL_PATH] [OPTIONS]
 Target Architecture: 2x NVIDIA A100 (80GB)
 
 Notes:
-  Ampere SM80 -> BF16 KV cache, BF16 expert activations, capped context.
-  Tensor parallelism is auto-selected: TP=2 requires vLLM >= 0.35.0 (native
-  Inkling weight loader). On older vLLM builds the fallback loader mis-shards
-  the per-head sink projection and the model fails to load, so TP=1 is used.
+  Inkling 2 Mini requires vLLM >= 0.35.0 (nightly). On older builds the model
+  falls back to the generic Transformers multimodal backend which cannot load
+  the NVFP4-quantized checkpoint correctly (see sink_proj assertion).
+  Inkling 2 Mini is also multimodal; on vLLM 0.34.x the Inkling2Processor
+  has no _get_num_multimodal_tokens so image input is disabled regardless.
 
 Options:
   --host HOST         Host/interface (default: ${SERVE_HOST})
   --port PORT         Port to listen on (default: ${SERVE_PORT})
   --tp N              Force tensor-parallel size (1 or 2; default: auto)
+  --force             Bypass the vLLM >= 0.35.0 precondition (dangerous)
+  --upgrade           Upgrade vLLM to the nightly wheel and exit
   -h, --help          Show this help message
 EOF
 }
@@ -37,6 +42,8 @@ while [[ $# -gt 0 ]]; do
     --port=*) SERVE_PORT="${1#*=}"; shift ;;
     --tp)     TENSOR_PARALLEL_SIZE="$2"; shift 2 ;;
     --tp=*)   TENSOR_PARALLEL_SIZE="${1#*=}"; shift ;;
+    --force)  FORCE_UNSUPPORTED=1; shift ;;
+    --upgrade) UPGRADE_ONLY=1; shift ;;
     -h|--help) usage; exit 0 ;;
     -*)        echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
     *)
@@ -125,6 +132,14 @@ PY
   return 1
 }
 
+if [[ "${UPGRADE_ONLY}" -eq 1 ]]; then
+  echo "[UPGRADE] Installing vLLM nightly in the current virtual environment..."
+  python3 -m pip install -U vllm --torch-backend=auto \
+    --extra-index-url https://wheels.vllm.ai/nightly
+  echo "[UPGRADE] Done. Re-run without --upgrade to serve."
+  exit 0
+fi
+
 if ! ensure_model_local "${MODEL_PATH}"; then
   exit 1
 fi
@@ -161,14 +176,14 @@ echo "[PRE-FLIGHT] Clearing CUDA memory caches..."
 python3 -c "import torch; torch.cuda.empty_cache()" 2>/dev/null || true
 
 # --- vLLM version gate -------------------------------------------------------
-# Inkling 2 Mini is only fully supported in vLLM >= 0.35.0 (nightly).
-# On older builds (0.32.x / 0.34.x) the native vLLM model implementation is
-# missing:
-#   * the model falls back to TransformersMultiModalMoEForCausalLM, and
-#   * Inkling2Processor lacks `_get_num_multimodal_tokens`, breaking the
-#     multimodal encoder budget calculation.
-# To keep the server usable on those builds we disable the image modality
-# so the text-only serving path is used. Upgrade to `nightly` to enable vision.
+# Inkling 2 Mini is only supported in vLLM >= 0.35.0 (nightly). On older
+# builds (0.32.x / 0.34.x) vLLM falls back to the generic
+# TransformersMultiModalMoEForCausalLM path, which cannot load this
+# NVFP4-quantized checkpoint:
+#   * sink_proj is created at half width (packed 4-bit uint8) while the
+#     checkpoint stores the BF16 width -> load-time AssertionError;
+#   * Inkling2Processor lacks `_get_num_multimodal_tokens`, breaking vision.
+# Neither is patchable via CLI flags, so refuse to run unless --force.
 VLLM_VERSION="$(python3 -c 'import vllm; print(vllm.__version__)' 2>/dev/null || echo 'unknown')"
 echo "[PRE-FLIGHT] Detected vLLM ${VLLM_VERSION}"
 
@@ -198,11 +213,27 @@ fi
 if [[ "${VLLM_GE_035}" == "1" ]]; then
   echo "[PRE-FLIGHT] vLLM >= 0.35.0 — native Inkling 2 Mini implementation + vision enabled."
 else
-  echo "[PRE-FLIGHT][WARN] vLLM ${VLLM_VERSION} < 0.35.0 — Inkling 2 Mini lacks native support." >&2
-  echo "[PRE-FLIGHT][WARN] Disabling image modality to work around missing Inkling2Processor API." >&2
-  echo "[PRE-FLIGHT][WARN] Upgrade to the nightly wheel to enable image input:" >&2
-  echo "                 uv pip install -U vllm --torch-backend=auto --extra-index-url https://wheels.vllm.ai/nightly" >&2
+  echo "[PRE-FLIGHT][ERROR] vLLM ${VLLM_VERSION} < 0.35.0 — Inkling 2 Mini cannot" >&2
+  echo "                    be served on this vLLM build:" >&2
+  echo "                      * the NVFP4 checkpoint fails with a sink_proj" >&2
+  echo "                        shape assertion ([24,2304] vs [24,1152]);" >&2
+  echo "                      * Inkling2Processor lacks _get_num_multimodal_tokens." >&2
+  echo >&2
+  echo "  Fix (recommended):" >&2
+  echo "    uv pip install -U vllm --torch-backend=auto \\" >&2
+  echo "      --extra-index-url https://wheels.vllm.ai/nightly" >&2
+  echo >&2
+  echo "  Quick helper:  $0 --upgrade" >&2
+  echo "  Bypass gate:   $0 --force   (will fail with the same assertion)" >&2
   MM_ARGS=(--limit-mm-per-prompt '{"image":0}')
+  if [[ "${FORCE_UNSUPPORTED}" -ne 1 ]]; then
+    exit 1
+  fi
+  echo "[PRE-FLIGHT][WARN] --force set: continuing on unsupported vLLM; expect failure." >&2
+fi
+
+if [[ "${FORCE_UNSUPPORTED}" -eq 1 && "${VLLM_GE_035}" == "1" ]]; then
+  echo "[PRE-FLIGHT][WARN] --force ignored on vLLM >= 0.35.0." >&2
 fi
 
 # --- DSpark speculative gating ----------------------------------------------
@@ -244,34 +275,15 @@ else
 fi
 
 # --- Tensor-parallel size selection -----------------------------------------
-# vLLM only has a TP-correct Inkling weight loader in >= 0.35.0. On older builds
-# the TransformersMultiModalMoE fallback column-shards per-head projections
-# (e.g. self_attn.sink_proj -> [24,1152] vs checkpoint [24,2304]) and weight
-# loading fails. TP=1 sidesteps sharding entirely. When TP is not forced with
-# --tp we pick it based on the detected vLLM version and available GPUs.
 GPU_COUNT="$(python3 -c 'import torch; print(torch.cuda.device_count())' 2>/dev/null || echo 0)"
 
 if [[ -n "${TENSOR_PARALLEL_SIZE}" ]]; then
   echo "[PRE-FLIGHT] Tensor-parallel size forced to ${TENSOR_PARALLEL_SIZE} (--tp)."
 else
-  if [[ ( "${VLLM_VERSION}" == "unknown" ) || "${VLLM_GE_035:-0}" != "1" ]]; then
-    if [[ "${GPU_COUNT}" -ge 2 ]]; then
-      echo "[PRE-FLIGHT] vLLM < 0.35.0 detected: defaulting to TP=1 (avoids Inkling"
-      echo "               per-head sharding bug in the fallback loader)."
-    fi
-    TENSOR_PARALLEL_SIZE=1
-  else
-    TENSOR_PARALLEL_SIZE="${GPU_COUNT}"
-    if [[ "${TENSOR_PARALLEL_SIZE}" -lt 1 ]]; then TENSOR_PARALLEL_SIZE=1; fi
-    if [[ "${TENSOR_PARALLEL_SIZE}" -gt 2 ]]; then TENSOR_PARALLEL_SIZE=2; fi
-    echo "[PRE-FLIGHT] Auto tensor-parallel size: ${TENSOR_PARALLEL_SIZE}"
-  fi
-fi
-
-if [[ "${TENSOR_PARALLEL_SIZE}" == "1" ]] && [[ "${VLLM_VERSION}" != "unknown" ]] && [[ "${VLLM_GE_035:-0}" != "1" ]]; then
-  echo "[PRE-FLIGHT][WARN] Running TP=1 on a single A100 budget; the checkpoint is" >&2
-  echo "                 NVFP4 so weights (~18 GiB) fit comfortably, but throughput" >&2
-  echo "                 and max concurrency are lower than the TP=2 recipe." >&2
+  TENSOR_PARALLEL_SIZE="${GPU_COUNT}"
+  if [[ "${TENSOR_PARALLEL_SIZE}" -lt 1 ]]; then TENSOR_PARALLEL_SIZE=1; fi
+  if [[ "${TENSOR_PARALLEL_SIZE}" -gt 2 ]]; then TENSOR_PARALLEL_SIZE=2; fi
+  echo "[PRE-FLIGHT] Auto tensor-parallel size: ${TENSOR_PARALLEL_SIZE}"
 fi
 
 exec vllm serve "${MODEL_PATH}" \
