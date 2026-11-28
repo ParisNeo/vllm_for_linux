@@ -323,6 +323,18 @@ else
   echo "[PRE-FLIGHT] Auto tensor-parallel size: ${TENSOR_PARALLEL_SIZE}"
 fi
 
+# --- All-reduce backend selection -------------------------------------------
+# vLLM's custom all-reduce kernel (`csrc/custom_all_reduce.cuh`) faults with
+# "Cuda error ... 'invalid argument'" during CUDA-graph warm-up on this A100
+# (SM80) build. That kernel only matters for TP>1; on failure we fall back to
+# NCCL, which is well supported on 2x A100. Disable it whenever TP > 1 so the
+# engine starts cleanly. (TP=1 has no cross-GPU all-reduce to optimize.)
+COLLECTIVE_ARGS=()
+if [[ "${TENSOR_PARALLEL_SIZE}" -gt 1 ]]; then
+  COLLECTIVE_ARGS=(--disable-custom-all-reduce)
+  echo "[PRE-FLIGHT] Custom all-reduce disabled for TP=${TENSOR_PARALLEL_SIZE}; using NCCL."
+fi
+
 exec vllm serve "${MODEL_PATH}" \
   --host "${SERVE_HOST}" \
   --port "${SERVE_PORT}" \
@@ -337,5 +349,6 @@ exec vllm serve "${MODEL_PATH}" \
   --reasoning-parser inkling \
   --enable-auto-tool-choice \
   --tool-call-parser inkling \
+  "${COLLECTIVE_ARGS[@]}" \
   "${SPEC_ARGS[@]}" \
   "${MM_ARGS[@]}"
