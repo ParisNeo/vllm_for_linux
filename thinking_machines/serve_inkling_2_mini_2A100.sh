@@ -22,12 +22,12 @@ REPETITION_PENALTY="${REPETITION_PENALTY:-1.05}"
 MIN_P="${MIN_P:-0.02}"
 TEMPERATURE="${TEMPERATURE:-0.7}"
 TOP_P="${TOP_P:-0.95}"
-# When set to 1, disables vLLM's third-party plugin auto-loading for this run.
-# Inkling 2 Mini is plain text/multimodal chat and does not need vllm-omni.
-# vllm-omni monkey-patches vLLM internals and, when its version drifts from the
-# installed vLLM nightly, its import raises (e.g. cumem.unmap_and_release) and
-# floods startup. Setting this keeps a broken plugin out of the serve path.
-DISABLE_VLLM_PLUGINS="${DISABLE_VLLM_PLUGINS:-0}"
+# Third-party plugin auto-loading is DISABLED by default. Inkling 2 Mini is
+# plain text/multimodal chat and does not need vllm-omni. vllm-omni monkey-
+# patches vLLM internals and, when its version drifts from the installed nightly,
+# its import raises (e.g. cumem.unmap_and_release) and floods startup. Set
+# ENABLE_VLLM_PLUGINS=1 to opt back in if you actually need omni features.
+ENABLE_VLLM_PLUGINS="${ENABLE_VLLM_PLUGINS:-0}"
 DEFAULT_MODEL="${ROOT_DIR}/models/thinkingmachines__Inkling-2-Mini"
 
 usage() {
@@ -48,9 +48,9 @@ Parser defaults (on vLLM < 0.35.0 the scaffold is unstable):
 Sampling defaults are written to a generation-config JSON and passed via
 --generation-config (vllm serve has no sampling CLI flags). Env-overridable:
   REPETITION_PENALTY=${REPETITION_PENALTY} MIN_P=${MIN_P} TEMPERATURE=${TEMPERATURE} TOP_P=${TOP_P}
-Third-party vLLM plugins (e.g. vllm-omni) are optional for this model. Set
-  DISABLE_VLLM_PLUGINS=1
-to skip plugin auto-loading if a drifted plugin breaks startup.
+Third-party vLLM plugins (e.g. vllm-omni) are DISABLED by default for this model
+(a drifted plugin breaks against newer nightlies). Set ENABLE_VLLM_PLUGINS=1 to
+opt back in if you need omni features.
 </summary>
 
 Options:
@@ -189,12 +189,12 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export FLASHINFER_DISABLE_VERSION_CHECK=1
 export VLLM_ENGINE_READY_TIMEOUT_S=3600
 
-# Optional: skip vLLM third-party plugin auto-loading. Inkling 2 Mini does not
-# require vllm-omni; disabling plugins avoids startup noise/failures when an
-# installed plugin's internals drift from the vLLM nightly API.
-if [[ "${DISABLE_VLLM_PLUGINS}" == "1" ]]; then
+# Skip vLLM third-party plugin auto-loading unless explicitly requested. Inkling
+# 2 Mini does not require vllm-omni; disabling plugins avoids startup noise and
+# failures when an installed plugin's internals drift from the vLLM nightly API.
+if [[ "${ENABLE_VLLM_PLUGINS}" != "1" ]]; then
   export VLLM_PLUGINS=""
-  echo "[PRE-FLIGHT] vLLM third-party plugins disabled (DISABLE_VLLM_PLUGINS=1)."
+  echo "[PRE-FLIGHT] vLLM third-party plugins disabled (set ENABLE_VLLM_PLUGINS=1 to enable)."
 fi
 
 echo "============================================================"
@@ -400,12 +400,14 @@ fi
 
 # --- Sampling defaults (anti-repetition) ------------------------------------
 # `vllm serve` has no --repetition-penalty/--min-p/--temperature/--top-p CLI
-# flags. Defaults must come from a generation-config JSON file, which vLLM
-# loads via --generation-config. Write one at runtime so requests that omit
-# sampling params inherit anti-repetition settings and cannot loop forever.
+# flags. Defaults come from a generation-config *directory* (vLLM calls
+# GenerationConfig.from_pretrained on it and expects a generation_config.json
+# inside — passing a file path fails). We create such a directory with our
+# anti-repetition defaults so requests that omit sampling params inherit them
+# and cannot loop indefinitely.
 GENCFG_DIR="${ROOT_DIR}/.vllm_gencfg"
 mkdir -p "${GENCFG_DIR}"
-GENCFG_FILE="${GENCFG_DIR}/inkling_2_mini.json"
+GENCFG_FILE="${GENCFG_DIR}/generation_config.json"
 python3 - "${GENCFG_FILE}" "${TEMPERATURE}" "${TOP_P}" "${MIN_P}" "${REPETITION_PENALTY}" <<'PY'
 import json, sys
 path, temp, top_p, min_p, rep = sys.argv[1:6]
@@ -432,7 +434,7 @@ exec vllm serve "${MODEL_PATH}" \
   --dtype bfloat16 \
   --enable-prefix-caching \
   --trust-remote-code \
-  --generation-config "${GENCFG_FILE}" \
+  --generation-config "${GENCFG_DIR}" \
   "${PARSER_ARGS[@]}" \
   "${COLLECTIVE_ARGS[@]}" \
   "${SPEC_ARGS[@]}" \
