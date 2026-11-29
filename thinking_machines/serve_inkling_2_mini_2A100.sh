@@ -10,6 +10,18 @@ MODEL_PATH=""
 TENSOR_PARALLEL_SIZE=""
 FORCE_UNSUPPORTED=0
 UPGRADE_ONLY=0
+# Feature toggles (env-overridable) for the reasoning / tool-call parsers.
+# These off-by-default switches exist because on vLLM < 0.35.0 the parsers
+# interact badly with the Inkling chat template and cause degenerate text
+# repetition. On a full 0.35.0+ build they can be re-enabled.
+ENABLE_REASONING="${ENABLE_REASONING:-0}"
+ENABLE_TOOL_CALLING="${ENABLE_TOOL_CALLING:-0}"
+# Anti-repetition sampling defaults. Without these, a bad parser or a stalled
+# stop-token path can loop the same sentence forever. All env-overridable.
+REPETITION_PENALTY="${REPETITION_PENALTY:-1.05}"
+MIN_P="${MIN_P:-0.02}"
+TEMPERATURE="${TEMPERATURE:-0.7}"
+TOP_P="${TOP_P:-0.95}"
 DEFAULT_MODEL="${ROOT_DIR}/models/thinkingmachines__Inkling-2-Mini"
 
 usage() {
@@ -23,6 +35,12 @@ Notes:
   the NVFP4-quantized checkpoint correctly (see sink_proj assertion).
   Inkling 2 Mini is also multimodal; on vLLM 0.34.x the Inkling2Processor
   has no _get_num_multimodal_tokens so image input is disabled regardless.
+
+Parser defaults (on vLLM < 0.35.0 the scaffold is unstable):
+  ENABLE_REASONING=0  ENABLE_TOOL_CALLING=0
+  Set to 1 to re-enable --reasoning-parser/--tool-call-parser inkling.
+Anti-repetition sampling defaults (env-overridable):
+  REPETITION_PENALTY=${REPETITION_PENALTY} MIN_P=${MIN_P} TEMPERATURE=${TEMPERATURE} TOP_P=${TOP_P}
 
 Options:
   --host HOST         Host/interface (default: ${SERVE_HOST})
@@ -335,6 +353,35 @@ if [[ "${TENSOR_PARALLEL_SIZE}" -gt 1 ]]; then
   echo "[PRE-FLIGHT] Custom all-reduce disabled for TP=${TENSOR_PARALLEL_SIZE}; using NCCL."
 fi
 
+# --- Reasoning / tool-call parsers ------------------------------------------
+# Both parsers are opt-in (ENABLE_REASONING / ENABLE_TOOL_CALLING). On pre-0.35
+# nightlies they can consume the streaming output incorrectly and leave the
+# model without a stop signal, producing infinite repeated text. Default off.
+PARSER_ARGS=()
+if [[ "${ENABLE_REASONING}" == "1" ]]; then
+  PARSER_ARGS+=(--reasoning-parser inkling)
+  echo "[PRE-FLIGHT] Reasoning parser: inkling (ENABLE_REASONING=1)."
+else
+  echo "[PRE-FLIGHT] Reasoning parser: disabled (set ENABLE_REASONING=1 to enable)."
+fi
+if [[ "${ENABLE_TOOL_CALLING}" == "1" ]]; then
+  PARSER_ARGS+=(--enable-auto-tool-choice --tool-call-parser inkling)
+  echo "[PRE-FLIGHT] Tool-call parser: inkling (ENABLE_TOOL_CALLING=1)."
+else
+  echo "[PRE-FLIGHT] Tool-call parser: disabled (set ENABLE_TOOL_CALLING=1 to enable)."
+fi
+
+# --- Sampling defaults (anti-repetition) ------------------------------------
+# These apply to every request unless the client overrides them. They stop the
+# degenerate "same sentence forever" failure mode we observed.
+SAMPLING_ARGS=(
+  --repetition-penalty "${REPETITION_PENALTY}"
+  --min-p "${MIN_P}"
+  --temperature "${TEMPERATURE}"
+  --top-p "${TOP_P}"
+)
+echo "[PRE-FLIGHT] Sampling: rep_penalty=${REPETITION_PENALTY} min_p=${MIN_P} temp=${TEMPERATURE} top_p=${TOP_P}"
+
 exec vllm serve "${MODEL_PATH}" \
   --host "${SERVE_HOST}" \
   --port "${SERVE_PORT}" \
@@ -346,9 +393,8 @@ exec vllm serve "${MODEL_PATH}" \
   --dtype bfloat16 \
   --enable-prefix-caching \
   --trust-remote-code \
-  --reasoning-parser inkling \
-  --enable-auto-tool-choice \
-  --tool-call-parser inkling \
+  "${PARSER_ARGS[@]}" \
+  "${SAMPLING_ARGS[@]}" \
   "${COLLECTIVE_ARGS[@]}" \
   "${SPEC_ARGS[@]}" \
   "${MM_ARGS[@]}"
