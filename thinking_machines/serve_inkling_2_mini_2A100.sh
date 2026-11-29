@@ -22,6 +22,12 @@ REPETITION_PENALTY="${REPETITION_PENALTY:-1.05}"
 MIN_P="${MIN_P:-0.02}"
 TEMPERATURE="${TEMPERATURE:-0.7}"
 TOP_P="${TOP_P:-0.95}"
+# When set to 1, disables vLLM's third-party plugin auto-loading for this run.
+# Inkling 2 Mini is plain text/multimodal chat and does not need vllm-omni.
+# vllm-omni monkey-patches vLLM internals and, when its version drifts from the
+# installed vLLM nightly, its import raises (e.g. cumem.unmap_and_release) and
+# floods startup. Setting this keeps a broken plugin out of the serve path.
+DISABLE_VLLM_PLUGINS="${DISABLE_VLLM_PLUGINS:-0}"
 DEFAULT_MODEL="${ROOT_DIR}/models/thinkingmachines__Inkling-2-Mini"
 
 usage() {
@@ -39,8 +45,13 @@ Notes:
 Parser defaults (on vLLM < 0.35.0 the scaffold is unstable):
   ENABLE_REASONING=0  ENABLE_TOOL_CALLING=0
   Set to 1 to re-enable --reasoning-parser/--tool-call-parser inkling.
-Anti-repetition sampling defaults (env-overridable):
+Sampling defaults are written to a generation-config JSON and passed via
+--generation-config (vllm serve has no sampling CLI flags). Env-overridable:
   REPETITION_PENALTY=${REPETITION_PENALTY} MIN_P=${MIN_P} TEMPERATURE=${TEMPERATURE} TOP_P=${TOP_P}
+Third-party vLLM plugins (e.g. vllm-omni) are optional for this model. Set
+  DISABLE_VLLM_PLUGINS=1
+to skip plugin auto-loading if a drifted plugin breaks startup.
+</summary>
 
 Options:
   --host HOST         Host/interface (default: ${SERVE_HOST})
@@ -154,6 +165,14 @@ if [[ "${UPGRADE_ONLY}" -eq 1 ]]; then
   echo "[UPGRADE] Installing vLLM nightly in the current virtual environment..."
   python3 -m pip install -U vllm --torch-backend=auto \
     --extra-index-url https://wheels.vllm.ai/nightly
+  # vllm-omni is a plugin that monkey-patches vLLM internals. The pinned
+  # v0.32.0rc1 release patches vllm.device_allocator.cumem.unmap_and_release,
+  # which the newer nightly renamed to python_unmap_and_release -> plugin load
+  # fails. Tracking vllm-omni main keeps the plugin aligned with the nightly.
+  echo "[UPGRADE] Refreshing vllm-omni to main (aligned with nightly)..."
+  python3 -m pip install -U --no-deps \
+    "git+https://github.com/vllm-project/vllm-omni.git@main" \
+    || echo "[UPGRADE][WARN] vllm-omni refresh failed; the plugin may fail to load." >&2
   echo "[UPGRADE] Done. Re-run without --upgrade to serve."
   exit 0
 fi
@@ -169,6 +188,14 @@ export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:T
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export FLASHINFER_DISABLE_VERSION_CHECK=1
 export VLLM_ENGINE_READY_TIMEOUT_S=3600
+
+# Optional: skip vLLM third-party plugin auto-loading. Inkling 2 Mini does not
+# require vllm-omni; disabling plugins avoids startup noise/failures when an
+# installed plugin's internals drift from the vLLM nightly API.
+if [[ "${DISABLE_VLLM_PLUGINS}" == "1" ]]; then
+  export VLLM_PLUGINS=""
+  echo "[PRE-FLIGHT] vLLM third-party plugins disabled (DISABLE_VLLM_PLUGINS=1)."
+fi
 
 echo "============================================================"
 echo " ▶️ vLLM Cluster Launcher: Inkling 2 Mini (2x A100)"
@@ -372,15 +399,27 @@ else
 fi
 
 # --- Sampling defaults (anti-repetition) ------------------------------------
-# These apply to every request unless the client overrides them. They stop the
-# degenerate "same sentence forever" failure mode we observed.
-SAMPLING_ARGS=(
-  --repetition-penalty "${REPETITION_PENALTY}"
-  --min-p "${MIN_P}"
-  --temperature "${TEMPERATURE}"
-  --top-p "${TOP_P}"
-)
-echo "[PRE-FLIGHT] Sampling: rep_penalty=${REPETITION_PENALTY} min_p=${MIN_P} temp=${TEMPERATURE} top_p=${TOP_P}"
+# `vllm serve` has no --repetition-penalty/--min-p/--temperature/--top-p CLI
+# flags. Defaults must come from a generation-config JSON file, which vLLM
+# loads via --generation-config. Write one at runtime so requests that omit
+# sampling params inherit anti-repetition settings and cannot loop forever.
+GENCFG_DIR="${ROOT_DIR}/.vllm_gencfg"
+mkdir -p "${GENCFG_DIR}"
+GENCFG_FILE="${GENCFG_DIR}/inkling_2_mini.json"
+python3 - "${GENCFG_FILE}" "${TEMPERATURE}" "${TOP_P}" "${MIN_P}" "${REPETITION_PENALTY}" <<'PY'
+import json, sys
+path, temp, top_p, min_p, rep = sys.argv[1:6]
+data = {
+    "temperature": float(temp),
+    "top_p": float(top_p),
+    "min_p": float(min_p),
+    "repetition_penalty": float(rep),
+}
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2)
+print(f"[PRE-FLIGHT] Wrote generation config defaults to {path}: {data}")
+PY
+echo "[PRE-FLIGHT] Sampling defaults: rep_penalty=${REPETITION_PENALTY} min_p=${MIN_P} temp=${TEMPERATURE} top_p=${TOP_P}"
 
 exec vllm serve "${MODEL_PATH}" \
   --host "${SERVE_HOST}" \
@@ -393,8 +432,8 @@ exec vllm serve "${MODEL_PATH}" \
   --dtype bfloat16 \
   --enable-prefix-caching \
   --trust-remote-code \
+  --generation-config "${GENCFG_FILE}" \
   "${PARSER_ARGS[@]}" \
-  "${SAMPLING_ARGS[@]}" \
   "${COLLECTIVE_ARGS[@]}" \
   "${SPEC_ARGS[@]}" \
   "${MM_ARGS[@]}"
