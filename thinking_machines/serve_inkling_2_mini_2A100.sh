@@ -12,8 +12,9 @@ FORCE_UNSUPPORTED=0
 UPGRADE_ONLY=0
 # Feature toggles (env-overridable) for the reasoning / tool-call parsers.
 # These off-by-default switches exist because on vLLM < 0.35.0 the parsers
-# interact badly with the Inkling chat template and cause degenerate text
-# repetition. On a full 0.35.0+ build they can be re-enabled.
+# interact badly with the Inkling chat template and, combined with a wrong
+# reasoning_effort default, can cause degenerate text repetition. On a full
+# 0.35.0+ build they can be re-enabled.
 ENABLE_REASONING="${ENABLE_REASONING:-0}"
 ENABLE_TOOL_CALLING="${ENABLE_TOOL_CALLING:-0}"
 # Anti-repetition sampling defaults. Without these, a bad parser or a stalled
@@ -22,11 +23,17 @@ REPETITION_PENALTY="${REPETITION_PENALTY:-1.05}"
 MIN_P="${MIN_P:-0.02}"
 TEMPERATURE="${TEMPERATURE:-0.7}"
 TOP_P="${TOP_P:-0.95}"
+# Inkling 2 Mini is a reasoning model whose chat template injects a
+# `reasoning_effort` system instruction. The template default (high ≈ 0.9)
+# makes the model deliberate in long internal loops, which is the primary
+# cause of the observed infinite repetition. "low" curbs that. Set to "skip"
+# to omit the kwarg entirely (e.g. if a given chat template rejects it).
+REASONING_EFFORT="${REASONING_EFFORT:-low}"
 # Third-party plugin auto-loading is DISABLED by default. Inkling 2 Mini is
-# plain text/multimodal chat and does not need vllm-omni. vllm-omni monkey-
-# patches vLLM internals and, when its version drifts from the installed nightly,
-# its import raises (e.g. cumem.unmap_and_release) and floods startup. Set
-# ENABLE_VLLM_PLUGINS=1 to opt back in if you actually need omni features.
+# plain text chat and does not need vllm-omni. vllm-omni monkey-patches vLLM
+# internals and, when it drifts from the installed nightly, its import raises
+# (e.g. cumem.unmap_and_release) and floods startup. Set ENABLE_VLLM_PLUGINS=1
+# to opt back in if you actually need omni features.
 ENABLE_VLLM_PLUGINS="${ENABLE_VLLM_PLUGINS:-0}"
 DEFAULT_MODEL="${ROOT_DIR}/models/thinkingmachines__Inkling-2-Mini"
 
@@ -39,19 +46,18 @@ Notes:
   Inkling 2 Mini requires vLLM >= 0.35.0 (nightly). On older builds the model
   falls back to the generic Transformers multimodal backend which cannot load
   the NVFP4-quantized checkpoint correctly (see sink_proj assertion).
-  Inkling 2 Mini is also multimodal; on vLLM 0.34.x the Inkling2Processor
-  has no _get_num_multimodal_tokens so image input is disabled regardless.
 
 Parser defaults (on vLLM < 0.35.0 the scaffold is unstable):
   ENABLE_REASONING=0  ENABLE_TOOL_CALLING=0
   Set to 1 to re-enable --reasoning-parser/--tool-call-parser inkling.
+Reasoning effort is trimmed via the chat template to curb repetition loops:
+  REASONING_EFFORT=${REASONING_EFFORT}  (set to "skip" to omit)
 Sampling defaults are written to a generation-config JSON and passed via
 --generation-config (vllm serve has no sampling CLI flags). Env-overridable:
   REPETITION_PENALTY=${REPETITION_PENALTY} MIN_P=${MIN_P} TEMPERATURE=${TEMPERATURE} TOP_P=${TOP_P}
-Third-party vLLM plugins (e.g. vllm-omni) are DISABLED by default for this model
-(a drifted plugin breaks against newer nightlies). Set ENABLE_VLLM_PLUGINS=1 to
-opt back in if you need omni features.
-</summary>
+Third-party vLLM plugins (e.g. vllm-omni) are DISABLED by default for this
+model (a drifted plugin breaks against newer nightlies). Set
+ENABLE_VLLM_PLUGINS=1 to opt back in if you need omni features.
 
 Options:
   --host HOST         Host/interface (default: ${SERVE_HOST})
@@ -165,10 +171,9 @@ if [[ "${UPGRADE_ONLY}" -eq 1 ]]; then
   echo "[UPGRADE] Installing vLLM nightly in the current virtual environment..."
   python3 -m pip install -U vllm --torch-backend=auto \
     --extra-index-url https://wheels.vllm.ai/nightly
-  # vllm-omni is a plugin that monkey-patches vLLM internals. The pinned
-  # v0.32.0rc1 release patches vllm.device_allocator.cumem.unmap_and_release,
-  # which the newer nightly renamed to python_unmap_and_release -> plugin load
-  # fails. Tracking vllm-omni main keeps the plugin aligned with the nightly.
+  # vllm-omni is a plugin that monkey-patches vLLM internals. Tracking main
+  # keeps the plugin aligned with the nightly API; --no-deps avoids pulling a
+  # second vLLM copy.
   echo "[UPGRADE] Refreshing vllm-omni to main (aligned with nightly)..."
   python3 -m pip install -U --no-deps \
     "git+https://github.com/vllm-project/vllm-omni.git@main" \
@@ -398,6 +403,21 @@ else
   echo "[PRE-FLIGHT] Tool-call parser: disabled (set ENABLE_TOOL_CALLING=1 to enable)."
 fi
 
+# --- Reasoning-effort chat-template hint ------------------------------------
+# Inkling 2 Mini is a reasoning model; the chat template injects a
+# `reasoning_effort` system message (default: high ≈ 0.9). High effort makes
+# the model deliberate in long internal loops, which is the primary cause of
+# the observed infinite repetition. Trim it via --default-chat-template-kwargs
+# so requests that omit the kwarg inherit the calmer default. Set
+# REASONING_EFFORT=skip to omit the kwarg entirely if a template rejects it.
+CHAT_KW_ARGS=()
+if [[ "${REASONING_EFFORT}" != "skip" ]]; then
+  CHAT_KW_ARGS=(--default-chat-template-kwargs "{\"reasoning_effort\": \"${REASONING_EFFORT}\"}")
+  echo "[PRE-FLIGHT] Reasoning effort (chat template): ${REASONING_EFFORT}"
+else
+  echo "[PRE-FLIGHT] Reasoning effort kwarg omitted (REASONING_EFFORT=skip)."
+fi
+
 # --- Sampling defaults (anti-repetition) ------------------------------------
 # `vllm serve` has no --repetition-penalty/--min-p/--temperature/--top-p CLI
 # flags. Defaults come from a generation-config *directory* (vLLM calls
@@ -435,6 +455,7 @@ exec vllm serve "${MODEL_PATH}" \
   --enable-prefix-caching \
   --trust-remote-code \
   --generation-config "${GENCFG_DIR}" \
+  "${CHAT_KW_ARGS[@]}" \
   "${PARSER_ARGS[@]}" \
   "${COLLECTIVE_ARGS[@]}" \
   "${SPEC_ARGS[@]}" \

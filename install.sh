@@ -608,26 +608,37 @@ else
   fi
 fi
 
+# vLLM nightly is required for several current models (e.g. Inkling 2 Mini);
+# the last stable tag is too old for their native implementations.
 if [ "$USE_UV" -eq 1 ]; then
-  print_info "Installing required Python packages with uv..."
-  
- uv pip install -U \
-   "vllm==0.28.0" \
-    huggingface_hub \
-    ascii-colors \
-    torchao \
-    --torch-backend=auto
-
-  uv pip install -U git+https://github.com/vllm-project/vllm-omni.git
-else
-  print_info "Installing required Python packages with pip..."
-  python -m pip install --upgrade pip
- python -m pip install -U \
-   "vllm==0.28.0" \
+  print_info "Installing required Python packages with uv (vLLM nightly)..."
+  uv pip install -U \
+    vllm \
+    --torch-backend=auto \
+    --extra-index-url https://wheels.vllm.ai/nightly
+  uv pip install -U \
     huggingface_hub \
     ascii-colors \
     torchao
-  python -m pip install -U git+https://github.com/vllm-project/vllm-omni.git
+  # vllm-omni is an optional plugin that monkey-patches vLLM internals; track
+  # main so it stays aligned with the nightly API. --no-deps keeps it from
+  # dragging a second vLLM copy in.
+  uv pip install -U --no-deps \
+    "git+https://github.com/vllm-project/vllm-omni.git@main" \
+    || print_warn "vllm-omni (main) install failed; it is an optional plugin."
+else
+  print_info "Installing required Python packages with pip (vLLM nightly)..."
+  python -m pip install --upgrade pip
+  python -m pip install -U --pre \
+    vllm \
+    --extra-index-url https://wheels.vllm.ai/nightly
+  python -m pip install -U \
+    huggingface_hub \
+    ascii-colors \
+    torchao
+  python -m pip install -U --no-deps \
+    "git+https://github.com/vllm-project/vllm-omni.git@main" \
+    || print_warn "vllm-omni (main) install failed; it is an optional plugin."
 fi
 
 write_test_cuda
