@@ -11,6 +11,7 @@ nothing is written to a small '/tmp' partition.
 
 import argparse
 import builtins
+import contextlib
 import gc
 import hashlib
 import inspect
@@ -28,7 +29,7 @@ DEFAULT_BASE_DIR = SCRIPT_DIR / "models"
 
 
 def _repair_compressor_packages() -> None:
-    print("[REPAIR] Upgrading llmcompressor, compressed-tensors, transformers, accelerate, tabulate...")
+    print("[REPAIR] Reinstalling llmcompressor, compressed-tensors, transformers, accelerate, tabulate...")
     subprocess.check_call(
         [
             sys.executable,
@@ -105,7 +106,6 @@ def redirect_hf_and_temp_paths(work_dir: Path) -> None:
     os.environ["TEMP"] = str(tmp_dir)
     os.environ["TMP"] = str(tmp_dir)
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-    # Reduce CUDA allocator fragmentation during GPTQ Hessian and activation passes.
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
     print(f"[PATHS] HF_HOME           -> {hf_home}")
@@ -199,7 +199,7 @@ def _ensure_forward_has_func(module) -> None:
 
 
 def patch_llmcompressor_compat() -> None:
-    """Patch compressed_tensors forward/offload hooks and ensure 'torch' is in exec globals."""
+    """Patch compressed_tensors hooks, exec 'torch' global, and autowrap_forward."""
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
@@ -254,6 +254,33 @@ def patch_llmcompressor_compat() -> None:
 
         _exec_with_torch._qwen4_torch_ns_patched = True  # type: ignore[attr-defined]
         builtins.exec = _exec_with_torch
+
+    try:
+        import llmcompressor.pipelines.sequential.ast_helpers as ast_helpers
+
+        orig_autowrap_forward = getattr(ast_helpers, "autowrap_forward", None)
+        if orig_autowrap_forward is not None and not getattr(
+            orig_autowrap_forward, "_qwen4_safe_forward_patched", False
+        ):
+            @contextlib.contextmanager
+            def _safe_autowrap_forward(module, ignore=None):
+                try:
+                    with orig_autowrap_forward(module, ignore):
+                        yield
+                except KeyError as exc:
+                    if exc.args and exc.args[0] == "forward":
+                        print(
+                            f"[WARN] Skipping autowrap_forward on {type(module).__name__} "
+                            f"(no 'forward' function produced in wrapper namespace)."
+                        )
+                        yield
+                    else:
+                        raise
+
+            _safe_autowrap_forward._qwen4_safe_forward_patched = True  # type: ignore[attr-defined]
+            ast_helpers.autowrap_forward = _safe_autowrap_forward
+    except ImportError:
+        pass
 
 
 def build_max_memory(gpu_headroom_gb: int, cpu_offload_gb: int, expected_gpus: int) -> dict[int | str, str]:
@@ -375,11 +402,23 @@ def quantize_model(
         num_calibration_samples=num_samples,
         save_compressed=save_compressed,
     )
-    if pipeline_mode != "auto" and "pipeline" in inspect.signature(oneshot).parameters:
+    supports_pipeline = "pipeline" in inspect.signature(oneshot).parameters
+    if supports_pipeline and pipeline_mode != "auto":
         oneshot_kwargs["pipeline"] = pipeline_mode
 
     print(f"[3/4] Running W4A16 GPTQ quantization (pipeline='{pipeline_mode}')...")
-    oneshot(**oneshot_kwargs)
+    try:
+        oneshot(**oneshot_kwargs)
+    except Exception as exc:
+        if supports_pipeline and pipeline_mode != "basic":
+            print(
+                f"[WARN] Primary pipeline '{pipeline_mode}' failed ({exc}). "
+                f"Retrying with pipeline='basic'..."
+            )
+            oneshot_kwargs["pipeline"] = "basic"
+            oneshot(**oneshot_kwargs)
+        else:
+            raise
 
     clear_cuda_caches()
     print(f"[3/4] Saving quantized model to '{raw_quant_dir}'...")
@@ -522,7 +561,7 @@ def parse_args():
         "--pipeline",
         default="auto",
         choices=["auto", "sequential", "basic"],
-        help="llmcompressor calibration pipeline mode (default: auto; avoids autowrap_forward issues)",
+        help="llmcompressor calibration pipeline mode (default: auto)",
     )
     parser.add_argument(
         "--expected-gpus",
