@@ -10,6 +10,7 @@ nothing is written to a small '/tmp' partition.
 """
 
 import argparse
+import builtins
 import gc
 import hashlib
 import inspect
@@ -166,37 +167,72 @@ def _ensure_forward_has_func(module) -> None:
         module.forward = types.MethodType(_bound_forward, module)
 
 
-def patch_compressed_tensors_partial_forward() -> None:
-    """Ensure module.forward has __func__ when compressed_tensors inspects it on functools.partial."""
+def patch_llmcompressor_compat() -> None:
+    """Patch compressed_tensors and sequential autowrap for MoE / Python 3.13 compatibility."""
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    # Ensure 'torch' is available in builtins when autowrap_forward executes generated code.
+    if not hasattr(builtins, "torch"):
+        setattr(builtins, "torch", torch)
+    if not hasattr(builtins, "nn"):
+        setattr(builtins, "nn", nn)
+    if not hasattr(builtins, "F"):
+        setattr(builtins, "F", F)
+
     try:
         import compressed_tensors.offload.dispatch as ct_dispatch
         import compressed_tensors.offload.module as ct_offload_mod
         import compressed_tensors.quantization.lifecycle.forward as ct_forward
         import compressed_tensors.quantization.lifecycle.initialize as ct_init
+
+        orig_set_fwd = getattr(ct_forward, "set_forward_quantized", None)
+        if orig_set_fwd is not None and not getattr(orig_set_fwd, "_qwen4_partial_patched", False):
+            def _safe_set_forward_quantized(module, *args, **kwargs):
+                _ensure_forward_has_func(module)
+                return orig_set_fwd(module, *args, **kwargs)
+
+            _safe_set_forward_quantized._qwen4_partial_patched = True  # type: ignore[attr-defined]
+            ct_forward.set_forward_quantized = _safe_set_forward_quantized
+            if hasattr(ct_init, "set_forward_quantized"):
+                ct_init.set_forward_quantized = _safe_set_forward_quantized
+
+        orig_offload = getattr(ct_offload_mod, "offload_module", None)
+        if orig_offload is not None and not getattr(orig_offload, "_qwen4_partial_patched", False):
+            def _safe_offload_module(module, *args, **kwargs):
+                _ensure_forward_has_func(module)
+                return orig_offload(module, *args, **kwargs)
+
+            _safe_offload_module._qwen4_partial_patched = True  # type: ignore[attr-defined]
+            ct_offload_mod.offload_module = _safe_offload_module
+            if hasattr(ct_dispatch, "offload_module"):
+                ct_dispatch.offload_module = _safe_offload_module
     except ImportError:
-        return
+        pass
 
-    orig_set_fwd = getattr(ct_forward, "set_forward_quantized", None)
-    if orig_set_fwd is not None and not getattr(orig_set_fwd, "_qwen4_partial_patched", False):
-        def _safe_set_forward_quantized(module, *args, **kwargs):
-            _ensure_forward_has_func(module)
-            return orig_set_fwd(module, *args, **kwargs)
+    try:
+        import llmcompressor.pipelines.sequential.ast_helpers as ast_helpers
+        import llmcompressor.pipelines.sequential.helpers as seq_helpers
 
-        _safe_set_forward_quantized._qwen4_partial_patched = True  # type: ignore[attr-defined]
-        ct_forward.set_forward_quantized = _safe_set_forward_quantized
-        if hasattr(ct_init, "set_forward_quantized"):
-            ct_init.set_forward_quantized = _safe_set_forward_quantized
+        orig_exec = builtins.exec
+        if not getattr(orig_exec, "_qwen4_torch_ns_patched", False):
+            def _exec_with_torch(source, globals_dict=None, locals_dict=None, /):
+                if isinstance(globals_dict, dict) and "torch" not in globals_dict:
+                    globals_dict = dict(globals_dict)
+                    globals_dict["torch"] = torch
+                    globals_dict.setdefault("nn", nn)
+                    globals_dict.setdefault("F", F)
+                return orig_exec(source, globals_dict, locals_dict)
 
-    orig_offload = getattr(ct_offload_mod, "offload_module", None)
-    if orig_offload is not None and not getattr(orig_offload, "_qwen4_partial_patched", False):
-        def _safe_offload_module(module, *args, **kwargs):
-            _ensure_forward_has_func(module)
-            return orig_offload(module, *args, **kwargs)
-
-        _safe_offload_module._qwen4_partial_patched = True  # type: ignore[attr-defined]
-        ct_offload_mod.offload_module = _safe_offload_module
-        if hasattr(ct_dispatch, "offload_module"):
-            ct_dispatch.offload_module = _safe_offload_module
+            _exec_with_torch._qwen4_torch_ns_patched = True  # type: ignore[attr-defined]
+            builtins.exec = _exec_with_torch
+            if hasattr(ast_helpers, "__builtins__") and isinstance(ast_helpers.__builtins__, dict):
+                ast_helpers.__builtins__["exec"] = _exec_with_torch
+            if hasattr(seq_helpers, "__builtins__") and isinstance(seq_helpers.__builtins__, dict):
+                seq_helpers.__builtins__["exec"] = _exec_with_torch
+    except ImportError:
+        pass
 
 
 def build_max_memory(gpu_headroom_gb: int, cpu_offload_gb: int, expected_gpus: int) -> dict[int | str, str]:
@@ -305,7 +341,7 @@ def quantize_model(
         dampening_frac=dampening_frac,
     )
 
-    patch_compressed_tensors_partial_forward()
+    patch_llmcompressor_compat()
 
     oneshot_kwargs = dict(
         model=model,
