@@ -164,7 +164,7 @@ def build_max_memory(gpu_headroom_gb: int, cpu_offload_gb: int) -> dict[int | st
             total_gb = int(torch.cuda.get_device_properties(idx).total_memory / (1024**3))
             usable_gb = max(4, total_gb - gpu_headroom_gb)
             max_memory[idx] = f"{usable_gb}GiB"
-    max_memory["cpu"] = f"{max(16, cpu_offload_gb)}GiB"
+    max_memory["cpu"] = f"{max(32, cpu_offload_gb)}GiB"
     return max_memory
 
 
@@ -202,14 +202,12 @@ def quantize_model(
     )
     print(f"[3/4] Target device memory budget: {max_memory}")
 
-    offload_dir = work_dir / "_offload"
-    offload_dir.mkdir(parents=True, exist_ok=True)
-
+    # Omit offload_folder so tensors stay materialized on CUDA or CPU RAM
+    # rather than creating 'meta' device placeholders that fail in offload_module.
     load_kwargs = dict(
         dtype=torch.bfloat16,
         device_map="auto",
         max_memory=max_memory,
-        offload_folder=str(offload_dir),
         trust_remote_code=True,
         use_kernels=False,
     )
@@ -272,7 +270,6 @@ def quantize_model(
     model.save_pretrained(str(raw_quant_dir), save_compressed=True)
     tokenizer.save_pretrained(str(raw_quant_dir))
 
-    shutil.rmtree(offload_dir, ignore_errors=True)
     return raw_quant_dir
 
 
@@ -395,8 +392,8 @@ def parse_args():
     parser.add_argument(
         "--cpu-offload-gb",
         type=int,
-        default=128,
-        help="Max CPU RAM budget (in GiB) allowed for device_map offload (default: 128)",
+        default=256,
+        help="Max CPU RAM budget (in GiB) allowed for device_map offload (default: 256)",
     )
     parser.add_argument(
         "--hf-token",
