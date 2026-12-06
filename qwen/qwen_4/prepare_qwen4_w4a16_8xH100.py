@@ -28,23 +28,25 @@ DEFAULT_BASE_DIR = SCRIPT_DIR / "models"
 
 
 def _repair_compressor_packages() -> None:
-    print("[REPAIR] Reinstalling llmcompressor and compressed-tensors to fix broken imports...")
+    print("[REPAIR] Reinstalling llmcompressor, compressed-tensors, and tabulate...")
     subprocess.check_call(
         [
             sys.executable,
             "-m",
             "pip",
             "install",
+            "--no-cache-dir",
             "--upgrade",
             "--force-reinstall",
             "llmcompressor",
             "compressed-tensors",
+            "tabulate",
         ]
     )
 
 
 def ensure_dependencies_with_pipmaster(force_reinstall_compressor: bool = False):
-    """Ensure pipmaster is available, install missing packages, and repair broken compressor imports."""
+    """Ensure pipmaster is available, install missing packages, and repair broken imports."""
     try:
         import pipmaster as pm
     except ImportError:
@@ -60,6 +62,7 @@ def ensure_dependencies_with_pipmaster(force_reinstall_compressor: bool = False)
         "huggingface_hub",
         "safetensors",
         "datasets",
+        "tabulate",
     ]
     print(f"[PIPMASTER] Verifying packages: {', '.join(required_packages)}...")
     pm.ensure_packages(required_packages)
@@ -69,10 +72,11 @@ def ensure_dependencies_with_pipmaster(force_reinstall_compressor: bool = False)
         return
 
     try:
+        from compressed_tensors.linear.compressed_linear import CompressedLinear  # noqa: F401
         from llmcompressor.modifiers.quantization import GPTQModifier  # noqa: F401
         from llmcompressor.modifiers.transform import QuIPModifier  # noqa: F401
     except ImportError as exc:
-        print(f"[PIPMASTER] Detected broken llmcompressor/compressed-tensors import ({exc}).")
+        print(f"[PIPMASTER] Detected broken import ({exc}).")
         _repair_compressor_packages()
 
 
@@ -206,6 +210,7 @@ def patch_llmcompressor_compat() -> None:
         setattr(builtins, "F", F)
 
     try:
+        import compressed_tensors.linear.compressed_linear as ct_compressed_linear  # noqa: F401
         import compressed_tensors.offload.dispatch as ct_dispatch
         import compressed_tensors.offload.module as ct_offload_mod
         import compressed_tensors.quantization.lifecycle.forward as ct_forward
@@ -290,6 +295,7 @@ def quantize_model(
     cpu_offload_gb: int,
     expected_gpus: int,
     device_map_mode: str,
+    save_compressed: bool,
 ) -> Path:
     import torch
     from llmcompressor import oneshot
@@ -374,7 +380,7 @@ def quantize_model(
         recipe=recipe,
         max_seq_length=max_seq_len,
         num_calibration_samples=num_samples,
-        save_compressed=True,
+        save_compressed=save_compressed,
     )
     if "pipeline" in inspect.signature(oneshot).parameters:
         oneshot_kwargs["pipeline"] = "sequential"
@@ -384,7 +390,7 @@ def quantize_model(
 
     clear_cuda_caches()
     print(f"[3/4] Saving quantized model to '{raw_quant_dir}'...")
-    model.save_pretrained(str(raw_quant_dir), save_compressed=True)
+    model.save_pretrained(str(raw_quant_dir), save_compressed=save_compressed)
     tokenizer.save_pretrained(str(raw_quant_dir))
 
     shutil.rmtree(offload_dir, ignore_errors=True)
@@ -526,9 +532,14 @@ def parse_args():
         help="Expected GPU count for this 8x H100 variant (default: 8)",
     )
     parser.add_argument(
+        "--no-save-compressed",
+        action="store_true",
+        help="Save uncompressed/quantized-config weights instead of packed compressed format",
+    )
+    parser.add_argument(
         "--force-reinstall-compressor",
         action="store_true",
-        help="Force-reinstall llmcompressor and compressed-tensors before running",
+        help="Force-reinstall llmcompressor, compressed-tensors, and tabulate before running",
     )
     parser.add_argument(
         "--hf-token",
@@ -588,6 +599,7 @@ def main():
         cpu_offload_gb=args.cpu_offload_gb,
         expected_gpus=args.expected_gpus,
         device_map_mode=args.device_map,
+        save_compressed=not args.no_save_compressed,
     )
 
     assemble_export_bundle(
