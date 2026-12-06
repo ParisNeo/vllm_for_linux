@@ -467,10 +467,11 @@ def assemble_export_bundle(
         elif item.is_dir():
             shutil.copytree(item, export_dir / item.name)
 
-    for py_file in source_snapshot.glob("*.py"):
-        dest = export_dir / py_file.name
-        if not dest.exists():
-            shutil.copy2(py_file, dest)
+    skip = {"config.json", "model.safetensors.index.json", "README.md", ".gitattributes"}
+    for f in source_snapshot.iterdir():
+        if f.is_file() and f.suffix not in {".safetensors", ".bin", ".gguf"} and f.name not in skip \
+                and not (export_dir / f.name).exists():
+            shutil.copy2(f, export_dir / f.name)
 
     for legal in [*source_snapshot.glob("LICENSE*"), *source_snapshot.glob("NOTICE*")]:
         shutil.copy2(legal, export_dir / legal.name)
