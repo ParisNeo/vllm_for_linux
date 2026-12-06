@@ -179,11 +179,12 @@ def quantize_model(
 
     model = AutoModelForCausalLM.from_pretrained(
         str(model_source),
-        torch_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
         device_map="auto",
         max_memory=max_memory,
         offload_folder=str(offload_dir),
         trust_remote_code=True,
+        use_kernels=False,
     )
 
     calib_ds = build_calibration_dataset(
