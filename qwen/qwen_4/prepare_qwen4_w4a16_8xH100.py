@@ -11,7 +11,6 @@ nothing is written to a small '/tmp' partition.
 
 import argparse
 import builtins
-import contextlib
 import gc
 import hashlib
 import inspect
@@ -106,6 +105,7 @@ def redirect_hf_and_temp_paths(work_dir: Path) -> None:
     os.environ["TEMP"] = str(tmp_dir)
     os.environ["TMP"] = str(tmp_dir)
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+    # Reduce CUDA allocator fragmentation during GPTQ Hessian and activation passes.
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
     print(f"[PATHS] HF_HOME           -> {hf_home}")
@@ -198,8 +198,12 @@ def _ensure_forward_has_func(module) -> None:
         module.forward = types.MethodType(_bound_forward, module)
 
 
+def _noop_autowrap_forward(self, *args, **kwargs):
+    return self(*args, **kwargs)
+
+
 def patch_llmcompressor_compat() -> None:
-    """Patch compressed_tensors hooks, exec 'torch' global, and autowrap_forward."""
+    """Patch compressed_tensors hooks, exec 'torch' global, and missing 'forward' key."""
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
@@ -245,42 +249,27 @@ def patch_llmcompressor_compat() -> None:
     orig_exec = builtins.exec
     if not getattr(orig_exec, "_qwen4_torch_ns_patched", False):
         def _exec_with_torch(source, globals_dict=None, locals_dict=None, /):
+            ns = locals_dict if isinstance(locals_dict, dict) else globals_dict
             if isinstance(globals_dict, dict) and "torch" not in globals_dict:
                 globals_dict = dict(globals_dict)
                 globals_dict["torch"] = torch
                 globals_dict.setdefault("nn", nn)
                 globals_dict.setdefault("F", F)
-            return orig_exec(source, globals_dict, locals_dict)
+            result = orig_exec(source, globals_dict, locals_dict)
+            if isinstance(ns, dict) and "forward" not in ns:
+                ns["forward"] = _noop_autowrap_forward
+            return result
 
         _exec_with_torch._qwen4_torch_ns_patched = True  # type: ignore[attr-defined]
         builtins.exec = _exec_with_torch
 
-    try:
-        import llmcompressor.pipelines.sequential.ast_helpers as ast_helpers
+        try:
+            import llmcompressor.pipelines.sequential.ast_helpers as ast_helpers
 
-        orig_autowrap_forward = getattr(ast_helpers, "autowrap_forward", None)
-        if orig_autowrap_forward is not None and not getattr(
-            orig_autowrap_forward, "_qwen4_safe_forward_patched", False
-        ):
-            @contextlib.contextmanager
-            def _safe_autowrap_forward(module, ignore=None):
-                try:
-                    with orig_autowrap_forward(module, ignore):
-                        yield
-                except KeyError as exc:
-                    if exc.args and exc.args[0] == "forward":
-                        print(
-                            f"[WARN] Skipping autowrap_forward on {type(module).__name__} "
-                            f"(no 'forward' function produced in wrapper namespace)."
-                        )
-                        yield
-                    else:
-                        raise
-
-            _safe_autowrap_forward._qwen4_safe_forward_patched = True  # type: ignore[attr-defined]
-            ast_helpers.autowrap_forward = _safe_autowrap_forward
-    except ImportError:
-        pass
+            if isinstance(ast_helpers.__dict__.get("exec"), type(orig_exec)):
+                ast_helpers.__dict__["exec"] = _exec_with_torch
+        except ImportError:
+            pass
 
 
 def build_max_memory(gpu_headroom_gb: int, cpu_offload_gb: int, expected_gpus: int) -> dict[int | str, str]:
