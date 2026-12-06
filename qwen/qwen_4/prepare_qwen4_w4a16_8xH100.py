@@ -157,31 +157,46 @@ def clear_cuda_caches() -> None:
                 torch.cuda.empty_cache()
 
 
+def _ensure_forward_has_func(module) -> None:
+    fwd = getattr(module, "forward", None)
+    if fwd is not None and not hasattr(fwd, "__func__"):
+        def _bound_forward(self, *f_args, **f_kwargs):
+            return fwd(*f_args, **f_kwargs)
+
+        module.forward = types.MethodType(_bound_forward, module)
+
+
 def patch_compressed_tensors_partial_forward() -> None:
-    """Ensure module.forward has __func__ when set_forward_quantized runs on functools.partial."""
+    """Ensure module.forward has __func__ when compressed_tensors inspects it on functools.partial."""
     try:
+        import compressed_tensors.offload.dispatch as ct_dispatch
+        import compressed_tensors.offload.module as ct_offload_mod
         import compressed_tensors.quantization.lifecycle.forward as ct_forward
         import compressed_tensors.quantization.lifecycle.initialize as ct_init
     except ImportError:
         return
 
-    orig_fn = getattr(ct_forward, "set_forward_quantized", None)
-    if orig_fn is None or getattr(orig_fn, "_qwen4_partial_patched", False):
-        return
+    orig_set_fwd = getattr(ct_forward, "set_forward_quantized", None)
+    if orig_set_fwd is not None and not getattr(orig_set_fwd, "_qwen4_partial_patched", False):
+        def _safe_set_forward_quantized(module, *args, **kwargs):
+            _ensure_forward_has_func(module)
+            return orig_set_fwd(module, *args, **kwargs)
 
-    def _safe_set_forward_quantized(module, *args, **kwargs):
-        fwd = getattr(module, "forward", None)
-        if fwd is not None and not hasattr(fwd, "__func__"):
-            def _bound_forward(self, *f_args, **f_kwargs):
-                return fwd(*f_args, **f_kwargs)
+        _safe_set_forward_quantized._qwen4_partial_patched = True  # type: ignore[attr-defined]
+        ct_forward.set_forward_quantized = _safe_set_forward_quantized
+        if hasattr(ct_init, "set_forward_quantized"):
+            ct_init.set_forward_quantized = _safe_set_forward_quantized
 
-            module.forward = types.MethodType(_bound_forward, module)
-        return orig_fn(module, *args, **kwargs)
+    orig_offload = getattr(ct_offload_mod, "offload_module", None)
+    if orig_offload is not None and not getattr(orig_offload, "_qwen4_partial_patched", False):
+        def _safe_offload_module(module, *args, **kwargs):
+            _ensure_forward_has_func(module)
+            return orig_offload(module, *args, **kwargs)
 
-    _safe_set_forward_quantized._qwen4_partial_patched = True  # type: ignore[attr-defined]
-    ct_forward.set_forward_quantized = _safe_set_forward_quantized
-    if hasattr(ct_init, "set_forward_quantized"):
-        ct_init.set_forward_quantized = _safe_set_forward_quantized
+        _safe_offload_module._qwen4_partial_patched = True  # type: ignore[attr-defined]
+        ct_offload_mod.offload_module = _safe_offload_module
+        if hasattr(ct_dispatch, "offload_module"):
+            ct_dispatch.offload_module = _safe_offload_module
 
 
 def build_max_memory(gpu_headroom_gb: int, cpu_offload_gb: int, expected_gpus: int) -> dict[int | str, str]:
