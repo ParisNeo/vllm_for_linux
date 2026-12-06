@@ -247,12 +247,25 @@ def patch_llmcompressor_compat() -> None:
         orig_exec = builtins.exec
         if not getattr(orig_exec, "_qwen4_torch_ns_patched", False):
             def _exec_with_torch(source, globals_dict=None, locals_dict=None, /):
+                target_ns = locals_dict if isinstance(locals_dict, dict) else globals_dict
                 if isinstance(globals_dict, dict) and "torch" not in globals_dict:
                     globals_dict = dict(globals_dict)
                     globals_dict["torch"] = torch
                     globals_dict.setdefault("nn", nn)
                     globals_dict.setdefault("F", F)
-                return orig_exec(source, globals_dict, locals_dict)
+                result = orig_exec(source, globals_dict, locals_dict)
+                if isinstance(target_ns, dict) and "forward" not in target_ns:
+                    defined_fn = next(
+                        (
+                            val
+                            for key, val in target_ns.items()
+                            if callable(val) and not key.startswith("_")
+                        ),
+                        None,
+                    )
+                    if defined_fn is not None:
+                        target_ns["forward"] = defined_fn
+                return result
 
             _exec_with_torch._qwen4_torch_ns_patched = True  # type: ignore[attr-defined]
             builtins.exec = _exec_with_torch
