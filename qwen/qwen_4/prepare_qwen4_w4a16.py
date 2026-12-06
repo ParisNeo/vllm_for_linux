@@ -70,6 +70,9 @@ def redirect_hf_and_temp_paths(work_dir: Path) -> None:
     os.environ["TMPDIR"] = str(tmp_dir)
     os.environ["TEMP"] = str(tmp_dir)
     os.environ["TMP"] = str(tmp_dir)
+    # Reduce CUDA allocator fragmentation during the memory-heavy MoE
+    # linearization step performed by llmcompressor.
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
     print(f"[PATHS] HF_HOME        -> {hf_home}")
     print(f"[PATHS] HF_HUB_CACHE   -> {hf_hub_cache}")
@@ -165,12 +168,18 @@ def quantize_model(
     print(f"[3/4] Loading tokenizer and model from '{model_source}'...")
     tokenizer = AutoTokenizer.from_pretrained(str(model_source), trust_remote_code=True)
 
+    # Leave generous headroom on each GPU so the MoE linearization step
+    # (which materializes extra expert Linear layers) does not OOM.
     max_memory = {}
     if torch.cuda.is_available():
         for idx in range(torch.cuda.device_count()):
             total_gb = int(torch.cuda.get_device_properties(idx).total_memory / (1024**3))
-            max_memory[idx] = f"{max(1, total_gb - 2)}GiB"
-    max_memory["cpu"] = f"{cpu_offload_gb}GiB"
+            usable_gb = max(1, total_gb - 6)
+            max_memory[idx] = f"{usable_gb}GiB"
+    if cpu_offload_gb > 0:
+        max_memory["cpu"] = f"{cpu_offload_gb}GiB"
+    else:
+        max_memory["cpu"] = "0GiB"
 
     offload_dir = work_dir / "_offload"
     offload_dir.mkdir(parents=True, exist_ok=True)
@@ -342,8 +351,10 @@ def parse_args():
     parser.add_argument(
         "--cpu-offload-gb",
         type=int,
-        default=64,
-        help="Max CPU RAM budget (in GB) allowed for device_map offload (default: 64)",
+        default=0,
+        help="Max CPU RAM budget (in GB) allowed for device_map offload (default: 0). "
+        "Keep 0 when the full model fits on the available GPUs to avoid OOM during "
+        "MoE linearization; increase only if GPU memory is insufficient.",
     )
     parser.add_argument(
         "--hf-token",
