@@ -383,6 +383,33 @@ def quantize_model(
 
     patch_llmcompressor_compat()
 
+    import contextlib
+    import inspect
+    import llmcompressor.pipelines.sequential.ast_helpers as _ah
+
+    _orig_aw = _ah.autowrap_forward
+
+    @contextlib.contextmanager
+    def _dbg_autowrap(module, ignore):
+        cm = _orig_aw(module, ignore)
+        try:
+            val = cm.__enter__()
+        except KeyError:
+            cls = type(module)
+            print(f"[DEBUG] autowrap KeyError on {cls.__module__}.{cls.__qualname__}")
+            try:
+                print(inspect.getsource(cls.forward)[:2000])
+            except Exception as src_exc:
+                print(f"[DEBUG] getsource failed: {src_exc!r}")
+            print(f"[DEBUG] forward owner: {inspect.getmodule(cls.forward)}")
+            raise
+        try:
+            yield val
+        finally:
+            cm.__exit__(None, None, None)
+
+    _ah.autowrap_forward = _dbg_autowrap
+
     oneshot_kwargs = dict(
         model=model,
         processor=tokenizer,
