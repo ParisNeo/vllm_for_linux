@@ -71,8 +71,7 @@ def redirect_hf_and_temp_paths(work_dir: Path) -> None:
     os.environ["TMPDIR"] = str(tmp_dir)
     os.environ["TEMP"] = str(tmp_dir)
     os.environ["TMP"] = str(tmp_dir)
-    # Reduce CUDA allocator fragmentation during the memory-heavy MoE
-    # linearization and GPTQ quantization steps.
+    # Reduce CUDA allocator fragmentation during GPTQ Hessian and activation passes.
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
     print(f"[PATHS] HF_HOME           -> {hf_home}")
@@ -156,6 +155,19 @@ def clear_cuda_caches() -> None:
                 torch.cuda.empty_cache()
 
 
+def build_max_memory(gpu_headroom_gb: int, cpu_offload_gb: int) -> dict[int | str, str]:
+    import torch
+
+    max_memory: dict[int | str, str] = {}
+    if torch.cuda.is_available():
+        for idx in range(torch.cuda.device_count()):
+            total_gb = int(torch.cuda.get_device_properties(idx).total_memory / (1024**3))
+            usable_gb = max(4, total_gb - gpu_headroom_gb)
+            max_memory[idx] = f"{usable_gb}GiB"
+    max_memory["cpu"] = f"{max(16, cpu_offload_gb)}GiB"
+    return max_memory
+
+
 def quantize_model(
     model_source: Path,
     work_dir: Path,
@@ -166,8 +178,10 @@ def quantize_model(
     dampening_frac: float,
     gpu_headroom_gb: int,
     cpu_offload_gb: int,
+    linearize_on_cpu: bool,
 ) -> Path:
     import torch
+    from accelerate import dispatch_model, infer_auto_device_map
     from llmcompressor import oneshot
     from llmcompressor.modifiers.quantization import GPTQModifier
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -177,49 +191,65 @@ def quantize_model(
     if raw_quant_dir.exists():
         shutil.rmtree(raw_quant_dir)
 
+    if torch.cuda.is_available():
+        torch.cuda.set_device(0)
+    clear_cuda_caches()
+
     print(f"[3/4] Loading tokenizer and model from '{model_source}'...")
     tokenizer = AutoTokenizer.from_pretrained(str(model_source), trust_remote_code=True)
 
-    # Leave ample per-GPU headroom (default 10 GiB on A100-40GB) for GPTQ Hessians,
-    # activations, and MoE linearization/packing buffers.
-    max_memory = {}
-    if torch.cuda.is_available():
-        for idx in range(torch.cuda.device_count()):
-            total_gb = int(torch.cuda.get_device_properties(idx).total_memory / (1024**3))
-            usable_gb = max(1, total_gb - gpu_headroom_gb)
-            max_memory[idx] = f"{usable_gb}GiB"
-    max_memory["cpu"] = f"{max(0, cpu_offload_gb)}GiB"
-    print(f"[3/4] Device memory budget: {max_memory}")
+    max_memory = build_max_memory(
+        gpu_headroom_gb=gpu_headroom_gb,
+        cpu_offload_gb=cpu_offload_gb,
+    )
+    print(f"[3/4] Target device memory budget: {max_memory}")
 
     offload_dir = work_dir / "_offload"
     offload_dir.mkdir(parents=True, exist_ok=True)
 
-    # Linearize MoE experts *during* load (via llm-compressor's context
-    # manager) so we avoid the memory-doubling 2D -> 3D -> 2D post-load
-    # conversion that otherwise OOMs on large MoE checkpoints.
+    # Load and linearize MoE experts on CPU first when enabled so 3D -> nn.Linear
+    # conversion does not spike VRAM on a single 40 GB A100.
+    initial_device_map = "cpu" if (linearize_on_cpu and torch.cuda.is_available()) else "auto"
     load_kwargs = dict(
         dtype=torch.bfloat16,
-        device_map="auto",
-        max_memory=max_memory,
+        device_map=initial_device_map,
         offload_folder=str(offload_dir),
         trust_remote_code=True,
         use_kernels=False,
     )
+    if initial_device_map == "auto":
+        load_kwargs["max_memory"] = max_memory
 
     try:
         from llmcompressor.modeling.moe.linearize import load_quantizable_moe
 
-        print("[3/4] Loading model with on-load MoE linearization (memory-optimized)...")
+        print(f"[3/4] Loading model with MoE linearization (initial_device_map={initial_device_map})...")
         with load_quantizable_moe():
             model = AutoModelForCausalLM.from_pretrained(str(model_source), **load_kwargs)
     except (ImportError, AttributeError, TypeError):
         print(
             "[3/4] load_quantizable_moe unavailable or incompatible; loading "
-            "normally (experts will be linearized post-load)..."
+            f"with initial_device_map={initial_device_map}..."
         )
         model = AutoModelForCausalLM.from_pretrained(str(model_source), **load_kwargs)
 
     clear_cuda_caches()
+
+    if initial_device_map == "cpu" and torch.cuda.is_available():
+        print("[3/4] Dispatching linearized model across GPUs and CPU with accelerate...")
+        no_split_classes = getattr(model, "_no_split_modules", None)
+        device_map = infer_auto_device_map(
+            model,
+            max_memory=max_memory,
+            no_split_module_classes=no_split_classes,
+            dtype=torch.bfloat16,
+        )
+        model = dispatch_model(
+            model,
+            device_map=device_map,
+            offload_dir=str(offload_dir),
+        )
+        clear_cuda_caches()
 
     calib_ds = build_calibration_dataset(
         tokenizer=tokenizer,
@@ -384,14 +414,19 @@ def parse_args():
     parser.add_argument(
         "--gpu-headroom-gb",
         type=int,
-        default=10,
-        help="Reserved VRAM headroom per GPU in GiB for Hessians/activations (default: 10)",
+        default=20,
+        help="Reserved VRAM headroom per GPU in GiB for Hessians/activations (default: 20)",
     )
     parser.add_argument(
         "--cpu-offload-gb",
         type=int,
-        default=48,
-        help="Max CPU RAM budget (in GiB) allowed for device_map offload (default: 48)",
+        default=128,
+        help="Max CPU RAM budget (in GiB) allowed for device_map offload (default: 128)",
+    )
+    parser.add_argument(
+        "--no-cpu-linearize",
+        action="store_true",
+        help="Load and linearize directly with device_map='auto' instead of CPU-first linearization",
     )
     parser.add_argument(
         "--hf-token",
@@ -442,6 +477,7 @@ def main():
         dampening_frac=args.dampening_frac,
         gpu_headroom_gb=args.gpu_headroom_gb,
         cpu_offload_gb=args.cpu_offload_gb,
+        linearize_on_cpu=not args.no_cpu_linearize,
     )
 
     assemble_export_bundle(
