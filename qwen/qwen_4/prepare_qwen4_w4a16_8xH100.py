@@ -28,7 +28,7 @@ DEFAULT_BASE_DIR = SCRIPT_DIR / "models"
 
 
 def _repair_compressor_packages() -> None:
-    print("[REPAIR] Reinstalling llmcompressor, compressed-tensors, and tabulate...")
+    print("[REPAIR] Upgrading llmcompressor, compressed-tensors, transformers, accelerate, tabulate...")
     subprocess.check_call(
         [
             sys.executable,
@@ -40,6 +40,8 @@ def _repair_compressor_packages() -> None:
             "--force-reinstall",
             "llmcompressor",
             "compressed-tensors",
+            "transformers",
+            "accelerate",
             "tabulate",
         ]
     )
@@ -197,7 +199,7 @@ def _ensure_forward_has_func(module) -> None:
 
 
 def patch_llmcompressor_compat() -> None:
-    """Patch compressed_tensors and sequential autowrap for MoE / Python 3.13 compatibility."""
+    """Patch compressed_tensors forward/offload hooks and ensure 'torch' is in exec globals."""
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
@@ -240,41 +242,18 @@ def patch_llmcompressor_compat() -> None:
     except ImportError:
         pass
 
-    try:
-        import llmcompressor.pipelines.sequential.ast_helpers as ast_helpers
-        import llmcompressor.pipelines.sequential.helpers as seq_helpers
+    orig_exec = builtins.exec
+    if not getattr(orig_exec, "_qwen4_torch_ns_patched", False):
+        def _exec_with_torch(source, globals_dict=None, locals_dict=None, /):
+            if isinstance(globals_dict, dict) and "torch" not in globals_dict:
+                globals_dict = dict(globals_dict)
+                globals_dict["torch"] = torch
+                globals_dict.setdefault("nn", nn)
+                globals_dict.setdefault("F", F)
+            return orig_exec(source, globals_dict, locals_dict)
 
-        orig_exec = builtins.exec
-        if not getattr(orig_exec, "_qwen4_torch_ns_patched", False):
-            def _exec_with_torch(source, globals_dict=None, locals_dict=None, /):
-                target_ns = locals_dict if isinstance(locals_dict, dict) else globals_dict
-                if isinstance(globals_dict, dict) and "torch" not in globals_dict:
-                    globals_dict = dict(globals_dict)
-                    globals_dict["torch"] = torch
-                    globals_dict.setdefault("nn", nn)
-                    globals_dict.setdefault("F", F)
-                result = orig_exec(source, globals_dict, locals_dict)
-                if isinstance(target_ns, dict) and "forward" not in target_ns:
-                    defined_fn = next(
-                        (
-                            val
-                            for key, val in target_ns.items()
-                            if callable(val) and not key.startswith("_")
-                        ),
-                        None,
-                    )
-                    if defined_fn is not None:
-                        target_ns["forward"] = defined_fn
-                return result
-
-            _exec_with_torch._qwen4_torch_ns_patched = True  # type: ignore[attr-defined]
-            builtins.exec = _exec_with_torch
-            if hasattr(ast_helpers, "__builtins__") and isinstance(ast_helpers.__builtins__, dict):
-                ast_helpers.__builtins__["exec"] = _exec_with_torch
-            if hasattr(seq_helpers, "__builtins__") and isinstance(seq_helpers.__builtins__, dict):
-                seq_helpers.__builtins__["exec"] = _exec_with_torch
-    except ImportError:
-        pass
+        _exec_with_torch._qwen4_torch_ns_patched = True  # type: ignore[attr-defined]
+        builtins.exec = _exec_with_torch
 
 
 def build_max_memory(gpu_headroom_gb: int, cpu_offload_gb: int, expected_gpus: int) -> dict[int | str, str]:
@@ -308,6 +287,7 @@ def quantize_model(
     cpu_offload_gb: int,
     expected_gpus: int,
     device_map_mode: str,
+    pipeline_mode: str,
     save_compressed: bool,
 ) -> Path:
     import torch
@@ -395,10 +375,10 @@ def quantize_model(
         num_calibration_samples=num_samples,
         save_compressed=save_compressed,
     )
-    if "pipeline" in inspect.signature(oneshot).parameters:
-        oneshot_kwargs["pipeline"] = "sequential"
+    if pipeline_mode != "auto" and "pipeline" in inspect.signature(oneshot).parameters:
+        oneshot_kwargs["pipeline"] = pipeline_mode
 
-    print("[3/4] Running W4A16 GPTQ quantization...")
+    print(f"[3/4] Running W4A16 GPTQ quantization (pipeline='{pipeline_mode}')...")
     oneshot(**oneshot_kwargs)
 
     clear_cuda_caches()
@@ -539,6 +519,12 @@ def parse_args():
         help="Accelerate device_map strategy (default: balanced)",
     )
     parser.add_argument(
+        "--pipeline",
+        default="auto",
+        choices=["auto", "sequential", "basic"],
+        help="llmcompressor calibration pipeline mode (default: auto; avoids autowrap_forward issues)",
+    )
+    parser.add_argument(
         "--expected-gpus",
         type=int,
         default=8,
@@ -552,7 +538,7 @@ def parse_args():
     parser.add_argument(
         "--force-reinstall-compressor",
         action="store_true",
-        help="Force-reinstall llmcompressor, compressed-tensors, and tabulate before running",
+        help="Force-reinstall llmcompressor, compressed-tensors, transformers, accelerate, tabulate",
     )
     parser.add_argument(
         "--hf-token",
@@ -612,6 +598,7 @@ def main():
         cpu_offload_gb=args.cpu_offload_gb,
         expected_gpus=args.expected_gpus,
         device_map_mode=args.device_map,
+        pipeline_mode=args.pipeline,
         save_compressed=not args.no_save_compressed,
     )
 
