@@ -247,7 +247,7 @@ def patch_llmcompressor_compat() -> None:
         pass
 
     orig_exec = builtins.exec
-    if not getattr(orig_exec, "_qwen4_torch_ns_patched", False):
+    if os.environ.get("QWEN4_EXEC_PATCH") == "1" and not getattr(orig_exec, "_qwen4_torch_ns_patched", False):
         def _exec_with_torch(source, globals_dict=None, locals_dict=None, /):
             ns = locals_dict if isinstance(locals_dict, dict) else globals_dict
             if isinstance(globals_dict, dict) and "torch" not in globals_dict:
@@ -373,12 +373,13 @@ def quantize_model(
         "*vision*",
     ]
 
-    recipe = GPTQModifier(
-        targets="Linear",
-        scheme="W4A16",
-        ignore=ignore_patterns,
-        dampening_frac=dampening_frac,
-    )
+    def make_recipe():
+        return GPTQModifier(
+            targets="Linear",
+            scheme="W4A16",
+            ignore=ignore_patterns,
+            dampening_frac=dampening_frac,
+        )
 
     patch_llmcompressor_compat()
 
@@ -386,7 +387,7 @@ def quantize_model(
         model=model,
         processor=tokenizer,
         dataset=calib_ds,
-        recipe=recipe,
+        recipe=make_recipe(),
         max_seq_length=max_seq_len,
         num_calibration_samples=num_samples,
         save_compressed=save_compressed,
@@ -398,16 +399,15 @@ def quantize_model(
     print(f"[3/4] Running W4A16 GPTQ quantization (pipeline='{pipeline_mode}')...")
     try:
         oneshot(**oneshot_kwargs)
-    except Exception as exc:
-        if supports_pipeline and pipeline_mode != "basic":
-            print(
-                f"[WARN] Primary pipeline '{pipeline_mode}' failed ({exc}). "
-                f"Retrying with pipeline='basic'..."
-            )
-            oneshot_kwargs["pipeline"] = "basic"
-            oneshot(**oneshot_kwargs)
-        else:
-            raise
+    except Exception:
+        import traceback
+
+        traceback.print_exc()
+        print(
+            f"[FATAL] Pipeline '{pipeline_mode}' failed. The model is now polluted by a "
+            f"half-initialized recipe; no in-process retry. Rerun with --pipeline basic."
+        )
+        raise
 
     clear_cuda_caches()
     print(f"[3/4] Saving quantized model to '{raw_quant_dir}'...")
