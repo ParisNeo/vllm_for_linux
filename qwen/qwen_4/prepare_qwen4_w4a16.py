@@ -93,10 +93,8 @@ def download_source_model(repo_id: str, target_dir: Path, token: str | None) -> 
     local_snapshot = snapshot_download(
         repo_id=repo_id,
         local_dir=str(target_dir),
-        local_dir_use_symlinks=False,
         token=token if token else False,
         ignore_patterns=["*.msgpack", "*.h5", "*.bin"],
-        resume_download=True,
         max_workers=8,
     )
     snapshot_path = Path(local_snapshot)
@@ -216,6 +214,7 @@ def quantize_model(
     print("[3/4] Running W4A16 GPTQ quantization...")
     oneshot(
         model=model,
+        processor=tokenizer,
         dataset=calib_ds,
         recipe=recipe,
         max_seq_length=max_seq_len,
