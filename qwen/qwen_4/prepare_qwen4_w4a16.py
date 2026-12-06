@@ -1,8 +1,13 @@
+
 #!/usr/bin/env python3
 """
 Download Qwen4-35B-A3B, auto-install missing dependencies via pipmaster,
 quantize routed MoE experts to W4A16 (INT4 weights / BF16 activations),
 and prepare a clean export directory ready to copy to a disk or another machine.
+
+All downloads, Hugging Face caches, and temporary files are redirected into the
+working directory (by default the local 'models' folder next to this script) so
+nothing is written to a small '/tmp' partition.
 """
 
 import argparse
@@ -13,6 +18,10 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+
+SCRIPT_DIR = Path(__file__).parent.resolve()
+DEFAULT_BASE_DIR = SCRIPT_DIR / "models"
 
 
 def ensure_dependencies_with_pipmaster():
@@ -38,12 +47,34 @@ def ensure_dependencies_with_pipmaster():
 
 ensure_dependencies_with_pipmaster()
 
-import torch  # noqa: E402
-from datasets import load_dataset  # noqa: E402
-from huggingface_hub import snapshot_download  # noqa: E402
-from llmcompressor import oneshot  # noqa: E402
-from llmcompressor.modifiers.quantization import GPTQModifier  # noqa: E402
-from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: E402
+
+def redirect_hf_and_temp_paths(work_dir: Path) -> None:
+    """Force HF caches and temp dirs onto the (large) working disk.
+
+    Must be called *before* huggingface_hub / datasets / transformers read their
+    environment variables, otherwise partial downloads would still land in
+    '/tmp' (or wherever TMPDIR points).
+    """
+    hf_home = work_dir / "_hf_home"
+    hf_hub_cache = hf_home / "hub"
+    hf_datasets_cache = hf_home / "datasets"
+    tmp_dir = work_dir / "_tmp"
+
+    for path in (hf_home, hf_hub_cache, hf_datasets_cache, tmp_dir):
+        path.mkdir(parents=True, exist_ok=True)
+
+    os.environ["HF_HOME"] = str(hf_home)
+    os.environ["HF_HUB_CACHE"] = str(hf_hub_cache)
+    os.environ["HF_DATASETS_CACHE"] = str(hf_datasets_cache)
+    os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
+    os.environ["TMPDIR"] = str(tmp_dir)
+    os.environ["TEMP"] = str(tmp_dir)
+    os.environ["TMP"] = str(tmp_dir)
+
+    print(f"[PATHS] HF_HOME        -> {hf_home}")
+    print(f"[PATHS] HF_HUB_CACHE   -> {hf_hub_cache}")
+    print(f"[PATHS] HF_DATASETS_CACHE -> {hf_datasets_cache}")
+    print(f"[PATHS] TMPDIR/TEMP/TMP -> {tmp_dir}")
 
 
 def sha256_file(path: Path) -> str:
@@ -54,15 +85,19 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def download_source_model(repo_id: str, cache_dir: Path, token: str | None) -> Path:
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    print(f"[1/4] Downloading source model '{repo_id}' into '{cache_dir}'...")
+def download_source_model(repo_id: str, target_dir: Path, token: str | None) -> Path:
+    from huggingface_hub import snapshot_download
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[1/4] Downloading source model '{repo_id}' into '{target_dir}'...")
     local_snapshot = snapshot_download(
         repo_id=repo_id,
-        cache_dir=str(cache_dir),
+        local_dir=str(target_dir),
+        local_dir_use_symlinks=False,
         token=token if token else False,
         ignore_patterns=["*.msgpack", "*.h5", "*.bin"],
         resume_download=True,
+        max_workers=8,
     )
     snapshot_path = Path(local_snapshot)
     print(f"[1/4] Source snapshot ready at: {snapshot_path}")
@@ -76,8 +111,11 @@ def build_calibration_dataset(
     num_samples: int,
     max_seq_len: int,
 ):
+    from datasets import load_dataset
+
     print(f"[2/4] Preparing {num_samples} calibration samples from '{dataset_name}' ({split})...")
     ds = load_dataset(dataset_name, split=f"{split}[:{num_samples}]")
+    ds.set_format(type=None)
 
     def to_text(sample):
         if "messages" in sample and sample["messages"]:
@@ -116,6 +154,11 @@ def quantize_model(
     dampening_frac: float,
     cpu_offload_gb: int,
 ) -> Path:
+    import torch
+    from llmcompressor import oneshot
+    from llmcompressor.modifiers.quantization import GPTQModifier
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
     work_dir.mkdir(parents=True, exist_ok=True)
     raw_quant_dir = work_dir / "_quantized_raw"
     if raw_quant_dir.exists():
@@ -247,7 +290,7 @@ def assemble_export_bundle(
     print(f"[4/4] Checksums written to: {export_dir / 'sha256sums.json'}")
 
 
-def main():
+def parse_args():
     parser = argparse.ArgumentParser(
         description="Download, quantize (W4A16), and package Qwen4-35B-A3B for transfer."
     )
@@ -258,13 +301,15 @@ def main():
     )
     parser.add_argument(
         "--work-dir",
-        default="/tmp/qwen4_work",
-        help="Temporary working directory for download and intermediate files",
+        default=None,
+        help="Working directory for download and intermediate files "
+        "(default: <script_dir>/models/_qwen4_work)",
     )
     parser.add_argument(
         "--export-dir",
-        default="/tmp/Qwen4-35B-A3B-W4A16-export",
-        help="Final clean directory ready to copy to external drive or transfer",
+        default=None,
+        help="Final clean directory ready to copy to external drive or transfer "
+        "(default: <script_dir>/models/Qwen4-35B-A3B-W4A16-export)",
     )
     parser.add_argument(
         "--dataset",
@@ -308,22 +353,38 @@ def main():
     parser.add_argument(
         "--keep-work-dir",
         action="store_true",
-        help="Keep temporary downloaded source snapshot in work-dir after export",
+        help="Keep the downloaded source snapshot and caches in work-dir after export",
+    )
+    return parser.parse_args()
+
+
+def sanitize_repo_id(repo_id: str) -> str:
+    return repo_id.replace("/", "__")
+
+
+def main():
+    args = parse_args()
+
+    work_dir = Path(args.work_dir).resolve() if args.work_dir else (DEFAULT_BASE_DIR / "_qwen4_work").resolve()
+    export_dir = (
+        Path(args.export_dir).resolve()
+        if args.export_dir
+        else (DEFAULT_BASE_DIR / "Qwen4-35B-A3B-W4A16-export").resolve()
     )
 
-    args = parser.parse_args()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    export_dir.parent.mkdir(parents=True, exist_ok=True)
 
-    work_dir = Path(args.work_dir).resolve()
-    export_dir = Path(args.export_dir).resolve()
-    cache_dir = work_dir / "hf_cache"
+    redirect_hf_and_temp_paths(work_dir)
 
+    model_target_dir = work_dir / sanitize_repo_id(args.repo_id)
     snapshot_path = download_source_model(
         repo_id=args.repo_id,
-        cache_dir=cache_dir,
+        target_dir=model_target_dir,
         token=args.hf_token or None,
     )
 
-    quantize_model(
+    raw_quant_dir = quantize_model(
         model_source=snapshot_path,
         work_dir=work_dir,
         dataset_name=args.dataset,
@@ -334,7 +395,6 @@ def main():
         cpu_offload_gb=args.cpu_offload_gb,
     )
 
-    raw_quant_dir = work_dir / "_quantized_raw"
     assemble_export_bundle(
         raw_quant_dir=raw_quant_dir,
         source_snapshot=snapshot_path,
@@ -345,7 +405,7 @@ def main():
     )
 
     if not args.keep_work_dir:
-        print("[CLEANUP] Removing temporary work directory...")
+        print("[CLEANUP] Removing temporary work directory (downloads + caches)...")
         shutil.rmtree(work_dir, ignore_errors=True)
 
     print("[ALL DONE] Ready to copy export folder:", export_dir)
