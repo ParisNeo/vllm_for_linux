@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Download Qwen4-35B-A3B, auto-install missing dependencies via pipmaster,
+Download Qwen4-35B-A3B, auto-install/repair dependencies via pipmaster/pip,
 quantize routed MoE experts to W4A16 (INT4 weights / BF16 activations) on 8x H100,
 and prepare a clean export directory ready to copy to a disk or another machine.
 
@@ -27,8 +27,24 @@ SCRIPT_DIR = Path(__file__).parent.resolve()
 DEFAULT_BASE_DIR = SCRIPT_DIR / "models"
 
 
-def ensure_dependencies_with_pipmaster():
-    """Ensure pipmaster is available, then install any missing required packages."""
+def _repair_compressor_packages() -> None:
+    print("[REPAIR] Reinstalling llmcompressor and compressed-tensors to fix broken imports...")
+    subprocess.check_call(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            "--force-reinstall",
+            "llmcompressor",
+            "compressed-tensors",
+        ]
+    )
+
+
+def ensure_dependencies_with_pipmaster(force_reinstall_compressor: bool = False):
+    """Ensure pipmaster is available, install missing packages, and repair broken compressor imports."""
     try:
         import pipmaster as pm
     except ImportError:
@@ -38,6 +54,7 @@ def ensure_dependencies_with_pipmaster():
 
     required_packages = [
         "llmcompressor",
+        "compressed-tensors",
         "transformers",
         "accelerate",
         "huggingface_hub",
@@ -47,8 +64,16 @@ def ensure_dependencies_with_pipmaster():
     print(f"[PIPMASTER] Verifying packages: {', '.join(required_packages)}...")
     pm.ensure_packages(required_packages)
 
+    if force_reinstall_compressor:
+        _repair_compressor_packages()
+        return
 
-ensure_dependencies_with_pipmaster()
+    try:
+        from llmcompressor.modifiers.quantization import GPTQModifier  # noqa: F401
+        from llmcompressor.modifiers.transform import QuIPModifier  # noqa: F401
+    except ImportError as exc:
+        print(f"[PIPMASTER] Detected broken llmcompressor/compressed-tensors import ({exc}).")
+        _repair_compressor_packages()
 
 
 def redirect_hf_and_temp_paths(work_dir: Path) -> None:
@@ -173,7 +198,6 @@ def patch_llmcompressor_compat() -> None:
     import torch.nn as nn
     import torch.nn.functional as F
 
-    # Ensure 'torch' is available in builtins when autowrap_forward executes generated code.
     if not hasattr(builtins, "torch"):
         setattr(builtins, "torch", torch)
     if not hasattr(builtins, "nn"):
@@ -502,6 +526,11 @@ def parse_args():
         help="Expected GPU count for this 8x H100 variant (default: 8)",
     )
     parser.add_argument(
+        "--force-reinstall-compressor",
+        action="store_true",
+        help="Force-reinstall llmcompressor and compressed-tensors before running",
+    )
+    parser.add_argument(
         "--hf-token",
         default=os.environ.get("HF_TOKEN", ""),
         help="Optional HF token (leave empty for public models; do not put personal publish token here)",
@@ -520,6 +549,9 @@ def sanitize_repo_id(repo_id: str) -> str:
 
 def main():
     args = parse_args()
+    ensure_dependencies_with_pipmaster(
+        force_reinstall_compressor=args.force_reinstall_compressor
+    )
 
     work_dir = (
         Path(args.work_dir).resolve()
