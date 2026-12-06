@@ -71,6 +71,7 @@ def redirect_hf_and_temp_paths(work_dir: Path) -> None:
     os.environ["TMPDIR"] = str(tmp_dir)
     os.environ["TEMP"] = str(tmp_dir)
     os.environ["TMP"] = str(tmp_dir)
+    # Reduce CUDA allocator fragmentation during GPTQ Hessian and activation passes.
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
     print(f"[PATHS] HF_HOME           -> {hf_home}")
@@ -169,8 +170,47 @@ def build_max_memory(gpu_headroom_gb: int, cpu_offload_gb: int, expected_gpus: i
             total_gb = int(torch.cuda.get_device_properties(idx).total_memory / (1024**3))
             usable_gb = max(8, total_gb - gpu_headroom_gb)
             max_memory[idx] = f"{usable_gb}GiB"
-    max_memory["cpu"] = f"{max(16, cpu_offload_gb)}GiB"
+    max_memory["cpu"] = f"{max(32, cpu_offload_gb)}GiB"
     return max_memory
+
+
+def load_model_with_fallback(
+    model_source: Path,
+    max_memory: dict[int | str, str],
+    offload_dir: Path,
+):
+    import torch
+    from transformers import AutoModelForCausalLM
+
+    def _try_load(device_map_value: str):
+        kwargs = dict(
+            dtype=torch.bfloat16,
+            device_map=device_map_value,
+            max_memory=max_memory,
+            trust_remote_code=True,
+            use_kernels=False,
+        )
+        if device_map_value == "auto_offload":
+            kwargs["offload_folder"] = str(offload_dir)
+
+        try:
+            from llmcompressor.modeling.moe.linearize import load_quantizable_moe
+
+            print(f"[3/4] Loading model with on-load MoE linearization (device_map='{device_map_value}')...")
+            with load_quantizable_moe():
+                return AutoModelForCausalLM.from_pretrained(str(model_source), **kwargs)
+        except (ImportError, AttributeError, TypeError):
+            print(f"[3/4] Loading model normally (device_map='{device_map_value}')...")
+            return AutoModelForCausalLM.from_pretrained(str(model_source), **kwargs)
+
+    # Prefer auto_offload for sequential compression when supported by compressed-tensors;
+    # otherwise fall back to device_map='auto' with conservative per-GPU headroom.
+    try:
+        return _try_load("auto_offload")
+    except (ValueError, KeyError, NotImplementedError, RuntimeError) as exc:
+        print(f"[WARN] device_map='auto_offload' unavailable or failed ({exc}); falling back to 'auto'...")
+        clear_cuda_caches()
+        return _try_load("auto")
 
 
 def quantize_model(
@@ -188,7 +228,7 @@ def quantize_model(
     import torch
     from llmcompressor import oneshot
     from llmcompressor.modifiers.quantization import GPTQModifier
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer
 
     work_dir.mkdir(parents=True, exist_ok=True)
     raw_quant_dir = work_dir / "_quantized_raw"
@@ -209,23 +249,14 @@ def quantize_model(
     )
     print(f"[3/4] Target device memory budget: {max_memory}")
 
-    load_kwargs = dict(
-        dtype=torch.bfloat16,
-        device_map="auto",
+    offload_dir = work_dir / "_offload"
+    offload_dir.mkdir(parents=True, exist_ok=True)
+
+    model = load_model_with_fallback(
+        model_source=model_source,
         max_memory=max_memory,
-        trust_remote_code=True,
-        use_kernels=False,
+        offload_dir=offload_dir,
     )
-
-    try:
-        from llmcompressor.modeling.moe.linearize import load_quantizable_moe
-
-        print("[3/4] Loading model with on-load MoE linearization...")
-        with load_quantizable_moe():
-            model = AutoModelForCausalLM.from_pretrained(str(model_source), **load_kwargs)
-    except (ImportError, AttributeError, TypeError):
-        print("[3/4] load_quantizable_moe unavailable or incompatible; loading with device_map='auto'...")
-        model = AutoModelForCausalLM.from_pretrained(str(model_source), **load_kwargs)
 
     clear_cuda_caches()
 
@@ -275,6 +306,7 @@ def quantize_model(
     model.save_pretrained(str(raw_quant_dir), save_compressed=True)
     tokenizer.save_pretrained(str(raw_quant_dir))
 
+    shutil.rmtree(offload_dir, ignore_errors=True)
     return raw_quant_dir
 
 
@@ -391,14 +423,14 @@ def parse_args():
     parser.add_argument(
         "--gpu-headroom-gb",
         type=int,
-        default=12,
-        help="Reserved VRAM headroom per H100 in GiB for Hessians/activations (default: 12)",
+        default=32,
+        help="Reserved VRAM headroom per H100 in GiB for Hessians/activations (default: 32)",
     )
     parser.add_argument(
         "--cpu-offload-gb",
         type=int,
-        default=64,
-        help="Max CPU RAM budget (in GiB) allowed for device_map offload (default: 64)",
+        default=128,
+        help="Max CPU RAM budget (in GiB) allowed for device_map offload (default: 128)",
     )
     parser.add_argument(
         "--expected-gpus",
