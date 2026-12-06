@@ -178,10 +178,8 @@ def quantize_model(
     dampening_frac: float,
     gpu_headroom_gb: int,
     cpu_offload_gb: int,
-    linearize_on_cpu: bool,
 ) -> Path:
     import torch
-    from accelerate import dispatch_model, infer_auto_device_map
     from llmcompressor import oneshot
     from llmcompressor.modifiers.quantization import GPTQModifier
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -207,49 +205,26 @@ def quantize_model(
     offload_dir = work_dir / "_offload"
     offload_dir.mkdir(parents=True, exist_ok=True)
 
-    # Load and linearize MoE experts on CPU first when enabled so 3D -> nn.Linear
-    # conversion does not spike VRAM on a single 40 GB A100.
-    initial_device_map = "cpu" if (linearize_on_cpu and torch.cuda.is_available()) else "auto"
     load_kwargs = dict(
         dtype=torch.bfloat16,
-        device_map=initial_device_map,
+        device_map="auto",
+        max_memory=max_memory,
         offload_folder=str(offload_dir),
         trust_remote_code=True,
         use_kernels=False,
     )
-    if initial_device_map == "auto":
-        load_kwargs["max_memory"] = max_memory
 
     try:
         from llmcompressor.modeling.moe.linearize import load_quantizable_moe
 
-        print(f"[3/4] Loading model with MoE linearization (initial_device_map={initial_device_map})...")
+        print("[3/4] Loading model with on-load MoE linearization...")
         with load_quantizable_moe():
             model = AutoModelForCausalLM.from_pretrained(str(model_source), **load_kwargs)
     except (ImportError, AttributeError, TypeError):
-        print(
-            "[3/4] load_quantizable_moe unavailable or incompatible; loading "
-            f"with initial_device_map={initial_device_map}..."
-        )
+        print("[3/4] load_quantizable_moe unavailable or incompatible; loading with device_map='auto'...")
         model = AutoModelForCausalLM.from_pretrained(str(model_source), **load_kwargs)
 
     clear_cuda_caches()
-
-    if initial_device_map == "cpu" and torch.cuda.is_available():
-        print("[3/4] Dispatching linearized model across GPUs and CPU with accelerate...")
-        no_split_classes = getattr(model, "_no_split_modules", None)
-        device_map = infer_auto_device_map(
-            model,
-            max_memory=max_memory,
-            no_split_module_classes=no_split_classes,
-            dtype=torch.bfloat16,
-        )
-        model = dispatch_model(
-            model,
-            device_map=device_map,
-            offload_dir=str(offload_dir),
-        )
-        clear_cuda_caches()
 
     calib_ds = build_calibration_dataset(
         tokenizer=tokenizer,
@@ -424,11 +399,6 @@ def parse_args():
         help="Max CPU RAM budget (in GiB) allowed for device_map offload (default: 128)",
     )
     parser.add_argument(
-        "--no-cpu-linearize",
-        action="store_true",
-        help="Load and linearize directly with device_map='auto' instead of CPU-first linearization",
-    )
-    parser.add_argument(
         "--hf-token",
         default=os.environ.get("HF_TOKEN", ""),
         help="Optional HF token (leave empty for public models; do not put personal publish token here)",
@@ -477,7 +447,6 @@ def main():
         dampening_frac=args.dampening_frac,
         gpu_headroom_gb=args.gpu_headroom_gb,
         cpu_offload_gb=args.cpu_offload_gb,
-        linearize_on_cpu=not args.no_cpu_linearize,
     )
 
     assemble_export_bundle(
