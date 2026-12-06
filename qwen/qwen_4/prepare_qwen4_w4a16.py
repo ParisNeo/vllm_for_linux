@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """
 Download Qwen4-35B-A3B, auto-install missing dependencies via pipmaster,
@@ -11,7 +10,9 @@ nothing is written to a small '/tmp' partition.
 """
 
 import argparse
+import gc
 import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -71,13 +72,13 @@ def redirect_hf_and_temp_paths(work_dir: Path) -> None:
     os.environ["TEMP"] = str(tmp_dir)
     os.environ["TMP"] = str(tmp_dir)
     # Reduce CUDA allocator fragmentation during the memory-heavy MoE
-    # linearization step performed by llmcompressor.
+    # linearization and GPTQ quantization steps.
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
-    print(f"[PATHS] HF_HOME        -> {hf_home}")
-    print(f"[PATHS] HF_HUB_CACHE   -> {hf_hub_cache}")
+    print(f"[PATHS] HF_HOME           -> {hf_home}")
+    print(f"[PATHS] HF_HUB_CACHE      -> {hf_hub_cache}")
     print(f"[PATHS] HF_DATASETS_CACHE -> {hf_datasets_cache}")
-    print(f"[PATHS] TMPDIR/TEMP/TMP -> {tmp_dir}")
+    print(f"[PATHS] TMPDIR/TEMP/TMP   -> {tmp_dir}")
 
 
 def sha256_file(path: Path) -> str:
@@ -145,6 +146,16 @@ def build_calibration_dataset(
     return tokenized
 
 
+def clear_cuda_caches() -> None:
+    import torch
+
+    gc.collect()
+    if torch.cuda.is_available():
+        for idx in range(torch.cuda.device_count()):
+            with torch.cuda.device(idx):
+                torch.cuda.empty_cache()
+
+
 def quantize_model(
     model_source: Path,
     work_dir: Path,
@@ -153,6 +164,7 @@ def quantize_model(
     num_samples: int,
     max_seq_len: int,
     dampening_frac: float,
+    gpu_headroom_gb: int,
     cpu_offload_gb: int,
 ) -> Path:
     import torch
@@ -168,18 +180,16 @@ def quantize_model(
     print(f"[3/4] Loading tokenizer and model from '{model_source}'...")
     tokenizer = AutoTokenizer.from_pretrained(str(model_source), trust_remote_code=True)
 
-    # Leave generous headroom on each GPU so the MoE linearization step
-    # (which materializes extra expert Linear layers) does not OOM.
+    # Leave ample per-GPU headroom (default 10 GiB on A100-40GB) for GPTQ Hessians,
+    # activations, and MoE linearization/packing buffers.
     max_memory = {}
     if torch.cuda.is_available():
         for idx in range(torch.cuda.device_count()):
             total_gb = int(torch.cuda.get_device_properties(idx).total_memory / (1024**3))
-            usable_gb = max(1, total_gb - 6)
+            usable_gb = max(1, total_gb - gpu_headroom_gb)
             max_memory[idx] = f"{usable_gb}GiB"
-    if cpu_offload_gb > 0:
-        max_memory["cpu"] = f"{cpu_offload_gb}GiB"
-    else:
-        max_memory["cpu"] = "0GiB"
+    max_memory["cpu"] = f"{max(0, cpu_offload_gb)}GiB"
+    print(f"[3/4] Device memory budget: {max_memory}")
 
     offload_dir = work_dir / "_offload"
     offload_dir.mkdir(parents=True, exist_ok=True)
@@ -203,9 +213,13 @@ def quantize_model(
         with load_quantizable_moe():
             model = AutoModelForCausalLM.from_pretrained(str(model_source), **load_kwargs)
     except (ImportError, AttributeError, TypeError):
-        print("[3/4] load_quantizable_moe unavailable or incompatible; loading "
-              "normally (experts will be linearized post-load)...")
+        print(
+            "[3/4] load_quantizable_moe unavailable or incompatible; loading "
+            "normally (experts will be linearized post-load)..."
+        )
         model = AutoModelForCausalLM.from_pretrained(str(model_source), **load_kwargs)
+
+    clear_cuda_caches()
 
     calib_ds = build_calibration_dataset(
         tokenizer=tokenizer,
@@ -233,8 +247,7 @@ def quantize_model(
         dampening_frac=dampening_frac,
     )
 
-    print("[3/4] Running W4A16 GPTQ quantization...")
-    oneshot(
+    oneshot_kwargs = dict(
         model=model,
         processor=tokenizer,
         dataset=calib_ds,
@@ -243,7 +256,14 @@ def quantize_model(
         num_calibration_samples=num_samples,
         save_compressed=True,
     )
+    if "pipeline" in inspect.signature(oneshot).parameters:
+        oneshot_kwargs["pipeline"] = "sequential"
 
+    print("[3/4] Running W4A16 GPTQ quantization...")
+    oneshot(**oneshot_kwargs)
+
+    clear_cuda_caches()
+    print(f"[3/4] Saving quantized model to '{raw_quant_dir}'...")
     model.save_pretrained(str(raw_quant_dir), save_compressed=True)
     tokenizer.save_pretrained(str(raw_quant_dir))
 
@@ -346,14 +366,14 @@ def parse_args():
     parser.add_argument(
         "--num-samples",
         type=int,
-        default=128,
-        help="Number of calibration samples (default: 128)",
+        default=64,
+        help="Number of calibration samples (default: 64)",
     )
     parser.add_argument(
         "--max-seq-len",
         type=int,
-        default=2048,
-        help="Max sequence length during calibration (default: 2048)",
+        default=1024,
+        help="Max sequence length during calibration (default: 1024)",
     )
     parser.add_argument(
         "--dampening-frac",
@@ -362,12 +382,16 @@ def parse_args():
         help="GPTQ Hessian dampening fraction (default: 0.01)",
     )
     parser.add_argument(
+        "--gpu-headroom-gb",
+        type=int,
+        default=10,
+        help="Reserved VRAM headroom per GPU in GiB for Hessians/activations (default: 10)",
+    )
+    parser.add_argument(
         "--cpu-offload-gb",
         type=int,
-        default=0,
-        help="Max CPU RAM budget (in GB) allowed for device_map offload (default: 0). "
-        "Keep 0 when the full model fits on the available GPUs to avoid OOM during "
-        "MoE linearization; increase only if GPU memory is insufficient.",
+        default=48,
+        help="Max CPU RAM budget (in GiB) allowed for device_map offload (default: 48)",
     )
     parser.add_argument(
         "--hf-token",
@@ -416,6 +440,7 @@ def main():
         num_samples=args.num_samples,
         max_seq_len=args.max_seq_len,
         dampening_frac=args.dampening_frac,
+        gpu_headroom_gb=args.gpu_headroom_gb,
         cpu_offload_gb=args.cpu_offload_gb,
     )
 
