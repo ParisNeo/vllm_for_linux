@@ -335,11 +335,10 @@ def quantize_model(
     offload_dir = work_dir / "_offload"
     offload_dir.mkdir(parents=True, exist_ok=True)
 
+    # Sequential pipeline owns dispatch: load on CPU, no accelerate sharding.
     load_kwargs = dict(
         dtype=torch.bfloat16,
-        device_map=device_map_mode,
-        max_memory=max_memory,
-        offload_folder=str(offload_dir),
+        device_map="cpu",
         trust_remote_code=True,
         use_kernels=False,
     )
