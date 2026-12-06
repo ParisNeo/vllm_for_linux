@@ -11,6 +11,7 @@ nothing is written to a small '/tmp' partition.
 
 import argparse
 import builtins
+import functools
 import gc
 import hashlib
 import inspect
@@ -192,6 +193,7 @@ def clear_cuda_caches() -> None:
 def _ensure_forward_has_func(module) -> None:
     fwd = getattr(module, "forward", None)
     if fwd is not None and not hasattr(fwd, "__func__"):
+        @functools.wraps(fwd)
         def _bound_forward(self, *f_args, **f_kwargs):
             return fwd(*f_args, **f_kwargs)
 
@@ -397,8 +399,9 @@ def quantize_model(
         except KeyError:
             cls = type(module)
             print(f"[DEBUG] autowrap KeyError on {cls.__module__}.{cls.__qualname__}")
+            print(f"[DEBUG] instance forward: {module.forward!r}")
             try:
-                print(inspect.getsource(cls.forward)[:2000])
+                print(inspect.getsource(module.forward)[:800])
             except Exception as src_exc:
                 print(f"[DEBUG] getsource failed: {src_exc!r}")
             print(f"[DEBUG] forward owner: {inspect.getmodule(cls.forward)}")
