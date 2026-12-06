@@ -184,8 +184,10 @@ def quantize_model(
     offload_dir = work_dir / "_offload"
     offload_dir.mkdir(parents=True, exist_ok=True)
 
-    model = AutoModelForCausalLM.from_pretrained(
-        str(model_source),
+    # Linearize MoE experts *during* load (via llm-compressor's context
+    # manager) so we avoid the memory-doubling 2D -> 3D -> 2D post-load
+    # conversion that otherwise OOMs on large MoE checkpoints.
+    load_kwargs = dict(
         dtype=torch.bfloat16,
         device_map="auto",
         max_memory=max_memory,
@@ -193,6 +195,17 @@ def quantize_model(
         trust_remote_code=True,
         use_kernels=False,
     )
+
+    try:
+        from llmcompressor.modeling.moe.linearize import load_quantizable_moe
+
+        print("[3/4] Loading model with on-load MoE linearization (memory-optimized)...")
+        with load_quantizable_moe():
+            model = AutoModelForCausalLM.from_pretrained(str(model_source), **load_kwargs)
+    except (ImportError, AttributeError, TypeError):
+        print("[3/4] load_quantizable_moe unavailable or incompatible; loading "
+              "normally (experts will be linearized post-load)...")
+        model = AutoModelForCausalLM.from_pretrained(str(model_source), **load_kwargs)
 
     calib_ds = build_calibration_dataset(
         tokenizer=tokenizer,
