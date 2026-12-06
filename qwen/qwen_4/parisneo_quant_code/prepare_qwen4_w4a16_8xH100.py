@@ -472,6 +472,13 @@ def assemble_export_bundle(
         if not dest.exists():
             shutil.copy2(py_file, dest)
 
+    for legal in [*source_snapshot.glob("LICENSE*"), *source_snapshot.glob("NOTICE*")]:
+        shutil.copy2(legal, export_dir / legal.name)
+
+    card_src = SCRIPT_DIR / "README_MODEL_CARD.md"
+    if card_src.exists():
+        shutil.copy2(card_src, export_dir / "README.md")
+
     readme_path = export_dir / "README.md"
     if not readme_path.exists():
         readme_path.write_text(
