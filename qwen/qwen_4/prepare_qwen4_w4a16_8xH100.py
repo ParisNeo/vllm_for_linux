@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 
@@ -71,6 +72,7 @@ def redirect_hf_and_temp_paths(work_dir: Path) -> None:
     os.environ["TMPDIR"] = str(tmp_dir)
     os.environ["TEMP"] = str(tmp_dir)
     os.environ["TMP"] = str(tmp_dir)
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     # Reduce CUDA allocator fragmentation during GPTQ Hessian and activation passes.
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
@@ -153,6 +155,33 @@ def clear_cuda_caches() -> None:
         for idx in range(torch.cuda.device_count()):
             with torch.cuda.device(idx):
                 torch.cuda.empty_cache()
+
+
+def patch_compressed_tensors_partial_forward() -> None:
+    """Ensure module.forward has __func__ when set_forward_quantized runs on functools.partial."""
+    try:
+        import compressed_tensors.quantization.lifecycle.forward as ct_forward
+        import compressed_tensors.quantization.lifecycle.initialize as ct_init
+    except ImportError:
+        return
+
+    orig_fn = getattr(ct_forward, "set_forward_quantized", None)
+    if orig_fn is None or getattr(orig_fn, "_qwen4_partial_patched", False):
+        return
+
+    def _safe_set_forward_quantized(module, *args, **kwargs):
+        fwd = getattr(module, "forward", None)
+        if fwd is not None and not hasattr(fwd, "__func__"):
+            def _bound_forward(self, *f_args, **f_kwargs):
+                return fwd(*f_args, **f_kwargs)
+
+            module.forward = types.MethodType(_bound_forward, module)
+        return orig_fn(module, *args, **kwargs)
+
+    _safe_set_forward_quantized._qwen4_partial_patched = True  # type: ignore[attr-defined]
+    ct_forward.set_forward_quantized = _safe_set_forward_quantized
+    if hasattr(ct_init, "set_forward_quantized"):
+        ct_init.set_forward_quantized = _safe_set_forward_quantized
 
 
 def build_max_memory(gpu_headroom_gb: int, cpu_offload_gb: int, expected_gpus: int) -> dict[int | str, str]:
@@ -260,6 +289,8 @@ def quantize_model(
         ignore=ignore_patterns,
         dampening_frac=dampening_frac,
     )
+
+    patch_compressed_tensors_partial_forward()
 
     oneshot_kwargs = dict(
         model=model,
