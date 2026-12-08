@@ -257,6 +257,6 @@ exec vllm serve "${MODEL_PATH}" \
   --kv-cache-dtype bfloat16 \
   --dtype auto \
   --enable-auto-tool-choice \
-  --tool-call-parser qwen4 \
-  --reasoning-parser qwen4 \
+  --tool-call-parser qwen3_xml \
+  --reasoning-parser qwen3 \
   --speculative-config '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'
