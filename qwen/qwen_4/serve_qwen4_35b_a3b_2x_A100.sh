@@ -7,6 +7,7 @@ VENV_DIR="${ROOT_DIR}/../../venv"
 SERVE_HOST="${HOST:-127.0.0.1}"
 SERVE_PORT="${PORT:-8000}"
 MODEL_PATH="${MODEL_PATH:-}"
+HF_REPO_ID="${HF_REPO_ID:-philbert440/Qwen4-35B-A3B-AWQ}"
 TP_SIZE="${TP_SIZE:-2}"
 
 # 2x A100 40GB = 80GB total VRAM (SM80, no native FP8 or NVFP4).
@@ -33,7 +34,8 @@ Notes:
 - ~20.5 GB N-gram table resides in host RAM (ensure >= 32 GB free RAM).
 
 Options:
-  --model PATH        Model directory or Hugging Face repo ID
+  --model PATH        Local model directory (default: ${DEFAULT_MODEL})
+  --repo ORG/REPO     Hugging Face repo ID (default: ${HF_REPO_ID})
   --host HOST         Host/interface (default: ${SERVE_HOST})
   --port PORT         Port to listen on (default: ${SERVE_PORT})
   --tp N              Tensor-parallel size (default: ${TP_SIZE})
@@ -42,7 +44,7 @@ Options:
   -h, --help          Show this help message
 
 Environment:
-  MODEL_PATH, HOST, PORT, TP_SIZE, MAX_MODEL_LEN, GPU_MEM_UTIL, CUDA_VISIBLE_DEVICES
+  MODEL_PATH, HF_REPO_ID, HOST, PORT, TP_SIZE, MAX_MODEL_LEN, GPU_MEM_UTIL, CUDA_VISIBLE_DEVICES
 EOF
 }
 
@@ -50,6 +52,8 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --model)      MODEL_PATH="$2"; shift 2 ;;
     --model=*)    MODEL_PATH="${1#*=}"; shift ;;
+    --repo)       HF_REPO_ID="$2"; shift 2 ;;
+    --repo=*)     HF_REPO_ID="${1#*=}"; shift ;;
     --host)       SERVE_HOST="$2"; shift 2 ;;
     --host=*)     SERVE_HOST="${1#*=}"; shift ;;
     --port)       SERVE_PORT="$2"; shift 2 ;;
@@ -91,6 +95,10 @@ fi
 
 resolve_repo_id() {
   local path_or_repo="$1"
+  if [[ -n "${HF_REPO_ID}" ]]; then
+    echo "${HF_REPO_ID}"
+    return 0
+  fi
   local models_prefix="${ROOT_DIR}/models/"
   if [[ "${path_or_repo}" == "${models_prefix}"* ]]; then
     local base
@@ -111,6 +119,11 @@ ensure_model_local() {
     return 0
   fi
 
+  if [[ "${repo_id}" != */* ]]; then
+    echo "[AUTO-DOWNLOAD][ERROR] Invalid repo ID '${repo_id}'. Pass --repo owner/repo." >&2
+    return 1
+  fi
+
   echo "[AUTO-DOWNLOAD] Model not found at '${model_path}' (repo: ${repo_id})."
   mkdir -p "${model_path}"
 
@@ -119,13 +132,12 @@ import sys
 from huggingface_hub import snapshot_download
 
 repo_id, local_dir = sys.argv[1], sys.argv[2]
-print(f"[*] Materializing '{repo_id}' into '{local_dir}' (reuses HF cache when available)...")
+print(f"[*] Materializing '{repo_id}' into '{local_dir}' (public access, reuses HF cache when available)...")
 snapshot_download(
     repo_id=repo_id,
     local_dir=local_dir,
-    local_dir_use_symlinks=False,
     ignore_patterns=["*.msgpack", "*.h5"],
-    resume_download=True,
+    token=False,
 )
 PY
   then
@@ -186,6 +198,7 @@ echo " KV Cache:    BF16 (no NVFP4 / no FP8 on SM80)"
 echo " Context:     ${MAX_MODEL_LEN} tokens | GPU Util: ${GPU_MEM_UTIL}"
 echo " Speculate:   MTP-3"
 echo " Model:       ${MODEL_PATH}"
+echo " Repo:        ${HF_REPO_ID}"
 echo " Endpoint:    ${SERVE_HOST}:${SERVE_PORT}"
 echo "============================================================"
 
