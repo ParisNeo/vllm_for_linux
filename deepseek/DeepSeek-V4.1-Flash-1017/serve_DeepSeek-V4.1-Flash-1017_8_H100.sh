@@ -167,7 +167,7 @@ exec vllm serve "${MODEL_PATH}" \
   --max-num-seqs 128 \
   --gpu-memory-utilization 0.94 \
   --enable-prefix-caching \
-  --reasoning-parser deepseek_r1 \
+  --reasoning-parser deepseek_v41 \
   --enable-auto-tool-choice \
   --tool-call-parser deepseek_v41 \
   --default-chat-template-kwargs '{"enable_thinking": true}'
