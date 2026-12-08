@@ -6,32 +6,34 @@ VENV_DIR="${ROOT_DIR}/../../venv"
 
 SERVE_HOST="${HOST:-127.0.0.1}"
 SERVE_PORT="${PORT:-8000}"
-MODEL_PATH=""
+MODEL_PATH="${MODEL_PATH:-}"
 TP_SIZE="${TP_SIZE:-2}"
 
-# 2x A100 40GB = 80GB total VRAM (SM80).
-# - Native FP8 checkpoint (~40 GB weights) leaves ~40 GB across 2 GPUs for
-#   activations, MTP-3 draft heads, and BF16 KV cache (no NVFP4 KV on SM80).
+# 2x A100 40GB = 80GB total VRAM (SM80, no native FP8 or NVFP4).
+# - 4-bit AWQ/GPTQ checkpoint (~18-22 GB weights) leaves ample VRAM across
+#   2 GPUs for activations, MTP-3 draft heads, and BF16 KV cache.
 # - 30 Gated DeltaNet layers keep a fixed-size state; only the 10 QSA layers
 #   scale KV memory with sequence length.
-# - Default context is capped conservatively at 8192 for 40GB cards; raise via
-#   MAX_MODEL_LEN if free VRAM allows.
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-8192}"
+# - ~20.5 GB N-gram table resides in host RAM (keep >= 32 GB free host RAM).
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-16384}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.88}"
-DEFAULT_MODEL="${ROOT_DIR}/models/Qwen__Qwen4-35B-A3B-FP8"
+DEFAULT_MODEL="${ROOT_DIR}/models/Qwen4-35B-A3B-AWQ"
 
 usage() {
   cat <<EOF
 Usage: $(basename "${BASH_SOURCE[0]}") [MODEL_PATH] [OPTIONS]
-Target Architecture: 2x NVIDIA A100 40GB (80GB total VRAM, SM80)
+Target Architecture: 2x NVIDIA A100 40GB (80GB total VRAM, SM80 - no FP8/NVFP4)
 
 Notes:
-  - A100 (SM80) does not support NVFP4 KV cache; KV cache runs in BF16.
-  - Context defaults to ${MAX_MODEL_LEN} tokens to fit 2x 40GB GPUs safely.
-  - Keeps MTP-3 speculative decoding enabled.
-  - ~20.5 GB N-gram table resides in host RAM (ensure >= 32 GB free RAM).
+- A100 (SM80) lacks native FP8 and NVFP4 support; use an AWQ/GPTQ 4-bit
+  checkpoint (verified free of FP8 layers) with BF16 KV cache.
+- Context defaults to ${MAX_MODEL_LEN} tokens for 2x 40GB GPUs; adjust via
+  --max-len or MAX_MODEL_LEN as needed.
+- Keeps MTP-3 speculative decoding enabled.
+- ~20.5 GB N-gram table resides in host RAM (ensure >= 32 GB free RAM).
 
 Options:
+  --model PATH        Model directory or Hugging Face repo ID
   --host HOST         Host/interface (default: ${SERVE_HOST})
   --port PORT         Port to listen on (default: ${SERVE_PORT})
   --tp N              Tensor-parallel size (default: ${TP_SIZE})
@@ -40,12 +42,14 @@ Options:
   -h, --help          Show this help message
 
 Environment:
-  HOST, PORT, TP_SIZE, MAX_MODEL_LEN, GPU_MEM_UTIL, CUDA_VISIBLE_DEVICES
+  MODEL_PATH, HOST, PORT, TP_SIZE, MAX_MODEL_LEN, GPU_MEM_UTIL, CUDA_VISIBLE_DEVICES
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --model)      MODEL_PATH="$2"; shift 2 ;;
+    --model=*)    MODEL_PATH="${1#*=}"; shift ;;
     --host)       SERVE_HOST="$2"; shift 2 ;;
     --host=*)     SERVE_HOST="${1#*=}"; shift ;;
     --port)       SERVE_PORT="$2"; shift 2 ;;
@@ -178,7 +182,7 @@ export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
 echo "============================================================"
 echo " ▶️ vLLM Launcher: Qwen4-35B-A3B (2x A100 40GB SM80)"
 echo " Target Arch: 2x A100 40GB / 80GB total (TP=${TP_SIZE})"
-echo " KV Cache:    BF16 (no NVFP4 on SM80)"
+echo " KV Cache:    BF16 (no NVFP4 / no FP8 on SM80)"
 echo " Context:     ${MAX_MODEL_LEN} tokens | GPU Util: ${GPU_MEM_UTIL}"
 echo " Speculate:   MTP-3"
 echo " Model:       ${MODEL_PATH}"
@@ -225,7 +229,7 @@ echo "[PRE-FLIGHT] Clearing CUDA memory caches..."
 python3 -c "import torch; torch.cuda.empty_cache()" 2>/dev/null || true
 
 # On SM80:
-# - BF16 KV cache (NVFP4 is unsupported).
+# - BF16 KV cache (NVFP4 and FP8 are unsupported).
 # - Disable custom all-reduce for TP>1 stability on SM80; rely on NCCL.
 # - Keep MTP-3 speculative decoding enabled.
 exec vllm serve "${MODEL_PATH}" \
